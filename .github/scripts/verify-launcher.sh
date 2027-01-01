@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
+target=${1:-0.2.0}
 
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
@@ -32,12 +33,12 @@ pinnedPackages: null
 mods:
   - screepsmod-market-deals-seeder
 extraPackages:
-  screepsmod-market-deals-seeder: "0.2.0"
+  screepsmod-market-deals-seeder: "$target"
 CONFIG
 for pass in upgrade repeat; do
   ./launcher apply
   echo "$pass installed $(version)"
-  test "$(version)" = 0.2.0
-  grep -F 'screepsmod-market-deals-seeder@0.2.0:' yarn.lock
+  test "$(version)" = "$target"
+  grep -F "screepsmod-market-deals-seeder@$target:" yarn.lock
   grep -F 'node_modules/screepsmod-market-deals-seeder/index.js' mods.json
 done
