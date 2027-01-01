@@ -44,11 +44,10 @@ function midnight(now, offset) {
   return new Date(now.getFullYear(), now.getMonth(), now.getDate() + offset);
 }
 
-// Keep both the backend's local date and the ISO/UTC date on the same day.
+// Keep local and UTC calendar dates aligned.
 function windowFor(day) {
   const utc = Date.UTC(day.getFullYear(), day.getMonth(), day.getDate());
-  // Use the later UTC equivalent of winter/summer 10:00. A stable opening
-  // keeps the oldest day inside 336 hours even when clocks fall back.
+  // Use the later seasonal opening to keep the oldest day within 336 h across DST.
   const year = day.getFullYear();
   const offset = Math.max(new Date(year, 0, 1, 10).getTimezoneOffset(),
     new Date(year, 6, 1, 10).getTimezoneOffset());
@@ -69,8 +68,7 @@ function nextRollover(now) {
   return now < today ? today : windowFor(midnight(now, 1)).start;
 }
 
-// Some adapters return no deletion count. Check the same narrow predicate
-// before and after removal to avoid reporting success on a swallowed error.
+// Verify deletion; some adapters swallow errors or return no count.
 async function prune(money, cutoff) {
   const filter = {$and: [
     {__seededBy: TAG}, {type: 'market.sell'}, {date: {$lt: cutoff}}
@@ -112,8 +110,7 @@ async function seed(config, options, prices, startup) {
     throw new Error('Invalid calendar window');
   }
 
-  // Count whole local days, including real sales outside 10–18.
-  // Read before writing anything. Some storage adapters resolve errors as undefined.
+  // Count whole local days; reject failed reads before writing.
   const sales = await money.find({$and: [
     {type: 'market.sell'}, {date: {$gte: oldest, $lt: midnight(now, 1)}}
   ]});
@@ -136,7 +133,6 @@ async function seed(config, options, prices, startup) {
       const day = midnight(latest, -d);
       const key = resourceType + ':' + day.getTime();
       const {count, volume} = totals.get(key) || {count: 0, volume: 0};
-      // One full seed contributes one transaction and 'amount' units.
       const needed = Math.max(minimum - count, minimum - Math.floor(volume / amount));
       if (needed <= 0) continue;
       const range = windowFor(day);
@@ -154,7 +150,7 @@ async function seed(config, options, prices, startup) {
   console.log('[market-deals-seed] Done. resources=' + prices.size + ' inserted=' + inserted + ' deleted=' + deleted);
 }
 
-// A fresh request/reply avoids trusting a persisted flag from an earlier boot.
+// Unique requests prevent stale readiness replies across restarts.
 const REQUEST = TAG + ':waiting';
 const REPLY = TAG + ':ready';
 
@@ -195,8 +191,7 @@ function installStartupGate(config) {
     const queue = engine.driver && engine.driver.queue;
     const bus = config.common.storage.pubsub;
     if (!queue || !queue.create || !bus) return;
-    // Screeps 4.3.4 awaits creation of the users queue in both loops.
-    // Hold main too so its tick watchdog cannot reset the queue while waiting.
+    // Gate both loops at users queue creation to avoid main's watchdog reset.
     const create = queue.create;
     queue.create = function gated(name, ...args) {
       if (name !== 'users') return create.call(this, name, ...args);
@@ -206,16 +201,14 @@ function installStartupGate(config) {
   });
 }
 
-// Both the hourly scheduler and the seeder call this same entry. Each rebuild
-// deletes all statistics first, so keep the entire async operation exclusive.
+// Serialize cron and seed rebuilds because calcMarketStats clears the collection.
 function serializeStats(job) {
   if (!job || typeof job[1] !== 'function') return;
   const calculate = job[1];
   let tail = Promise.resolve();
   job[1] = function(...args) {
     const result = tail.then(() => calculate.apply(this, args));
-    // The scheduler ignores the return value. Log failures and let the next
-    // rebuild run, while preserving rejection for callers that await it.
+    // Cron ignores the promise; keep the queue alive but propagate caller errors.
     tail = result.catch(error => console.error('[market-deals-seed] Statistics failed', error));
     return result;
   };
@@ -236,8 +229,7 @@ module.exports = function(config) {
   let fullDue = 0;
   let covered = new Set();
 
-  // A single timer prevents overlapping passes. Discovery must not move
-  // the deadline for the next regular run or the local day rollover.
+  // Serialize passes; discovery never postpones regular runs or rollover.
   async function run() {
     try {
       if (!options) options = settings();
@@ -256,8 +248,7 @@ module.exports = function(config) {
 
       const regular = startup || now >= fullDue;
       if (regular || [...prices.keys()].some(resource => !covered.has(resource))) {
-        // With no orders, release the initial gate at the end of the polling
-        // window. Do not clear the existing statistics just to rebuild nothing.
+        // Release at the deadline without an unnecessary stats rebuild.
         if (startup && !prices.size) {
           status = 'ready';
           console.log('[market-deals-seed] no orders after ' + Math.round((now - started) / 1000) +
