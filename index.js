@@ -6,7 +6,7 @@ const registered = new WeakSet();
 
 function setting(name, fallback) {
   const key = 'MARKET_SEED_' + name;
-  const raw = process.env[key] === undefined ? process.env[name] : process.env[key];
+  const raw = process.env[key];
   if (raw === undefined) return fallback;
   const value = Number(raw);
   if (!Number.isSafeInteger(value) || value <= 0) {
@@ -86,11 +86,15 @@ async function seed(config) {
     {type: 'market.sell'}, {date: {$gte: oldest, $lt: midnight(now, 1)}}
   ]});
   if (!Array.isArray(sales)) throw new Error('Invalid users.money result');
-  const counts = new Map();
+  const totals = new Map();
   for (const sale of sales) {
     if (!sale.market || !prices.has(sale.market.resourceType)) continue;
     const key = sale.market.resourceType + ':' + new Date(sale.date).setHours(0, 0, 0, 0);
-    counts.set(key, (counts.get(key) || 0) + 1);
+    const total = totals.get(key) || {count: 0, volume: 0};
+    total.count++;
+    const quantity = sale.market.amount;
+    if (Number.isFinite(quantity) && quantity > 0) total.volume += quantity;
+    totals.set(key, total);
   }
 
   await money.removeWhere({$and: [
@@ -100,10 +104,13 @@ async function seed(config) {
   for (const [resourceType, median] of prices) {
     for (let d = 0; d < days; d++) {
       const day = midnight(latest, -d);
-      const have = counts.get(resourceType + ':' + day.getTime()) || 0;
-      if (have >= minimum) continue;
+      const key = resourceType + ':' + day.getTime();
+      const {count, volume} = totals.get(key) || {count: 0, volume: 0};
+      // One full seed contributes one transaction and 'amount' units.
+      const needed = Math.max(minimum - count, minimum - Math.floor(volume / amount));
+      if (needed <= 0) continue;
       const range = windowFor(day);
-      for (let i = have; i < minimum; i++) {
+      for (let i = 0; i < needed; i++) {
         const price = median / scale * (0.95 + Math.random() * 0.1);
         await money.insert({
           user: 'system', type: 'market.sell', date: dealDate(range, now),
@@ -169,6 +176,21 @@ function installStartupGate(config) {
   });
 }
 
+// Both the hourly scheduler and the seeder call this same entry. Each rebuild
+// deletes all statistics first, so keep the entire async operation exclusive.
+function serializeStats(job) {
+  if (!job || typeof job[1] !== 'function') return;
+  const calculate = job[1];
+  let tail = Promise.resolve();
+  job[1] = function(...args) {
+    const result = tail.then(() => calculate.apply(this, args));
+    // The scheduler ignores the return value. Log failures and let the next
+    // rebuild run, while preserving rejection for callers that await it.
+    tail = result.catch(error => console.error('[market-deals-seed] Statistics failed', error));
+    return result;
+  };
+}
+
 module.exports = function(config) {
   if (!config) return;
   installStartupGate(config);
@@ -194,6 +216,7 @@ module.exports = function(config) {
   }
 
   backend.once('expressPostConfig', () => {
+    serializeStats(config.cronjobs && config.cronjobs.calcMarketStats);
     const bus = config.common.storage.pubsub;
     if (bus) {
       Promise.resolve().then(() => bus.subscribe(REQUEST, id => {
