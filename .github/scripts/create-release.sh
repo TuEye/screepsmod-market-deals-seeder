@@ -8,13 +8,13 @@ case "$CHANNEL" in
   *) echo "::error::Invalid npm channel"; exit 1 ;;
 esac
 
-# A retry can reuse a tag, but never move it or use a different commit.
+# Reuse only tags pointing to the tested commit.
 refs=$(git ls-remote origin "refs/tags/$tag" "refs/tags/$tag^{}")
 if [[ -z "$refs" ]]; then
   git tag "$tag" "$GITHUB_SHA"
   git push origin "refs/tags/$tag"
 else
-  # Prefer the peeled commit of an annotated tag.
+  # Dereference annotated tags.
   actual=$(awk '$2 ~ /\^\{\}$/ {peeled=$1} $2 !~ /\^\{\}$/ {direct=$1}
     END {print (peeled ? peeled : direct)}' <<<"$refs")
   if [[ "$actual" != "$GITHUB_SHA" ]]; then
@@ -23,7 +23,7 @@ else
   fi
 fi
 
-# If release creation already succeeded, allow a retry without changing it.
+# Reuse an existing release only if its status matches.
 if release=$(gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json isDraft,isPrerelease,url); then
   if ! jq -e --argjson rc "$prerelease" '(.isDraft == false) and (.isPrerelease == $rc)' <<<"$release" >/dev/null; then
     echo "::error::Existing release has unexpected draft or prerelease status"
