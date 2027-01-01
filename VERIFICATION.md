@@ -139,3 +139,22 @@ and 1000. Standalone tests cover all three regressions.
 Validated the publishing workflow with actionlint and nine local channel
 selection cases. npm publish was exercised only in dry-run mode. Live
 GitHub Actions credentials and npm publication were not tested.
+
+## RC.2 optional cleanup
+
+Four launches on one local Screeps 4.3.4 world with screepsmod-mongo,
+Redis, six processors and a 14-day seed window. Five extra fixtures covered a
+tagged sale one millisecond before the 30-day cutoff, a tagged sale exactly
+at midnight, another mod's sale, a tagged buy and a sale without our marker.
+
+| Retention | Inserted | Deleted | Fixture rows remaining |
+| --- | ---: | ---: | ---: |
+| Unset | 11760 | 0 | 5 |
+| 0 | 0 | 0 | 5 |
+| 30 | 0 | 1 | 4 |
+| 30 again | 0 | 0 | 4 |
+
+Only the expired sale with our marker disappeared. The test adapter emitted
+a deprecation notice for its MongoDB collection.count implementation.
+Standalone tests also cover invalid retention, a failed count, equal seed
+and retention windows, and the morning cutoff across a DST transition.
