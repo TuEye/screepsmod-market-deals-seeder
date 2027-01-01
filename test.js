@@ -84,7 +84,58 @@ function testCalendar() {
   }
 }
 
+async function testMarketRebuilds() {
+  const timers = [];
+  const sandbox = {
+    module: {}, console: {log() {}, error() {}},
+    process: {env: {DAYS: '1', MIN_DEALS_PER_DAY: '2', AMOUNT_PER_DEAL: '3', PRICE_SCALE: '4'}},
+    setTimeout: fn => timers.push(fn)
+  };
+  vm.runInNewContext(fs.readFileSync(require.resolve('./index'), 'utf8'), sandbox);
+  const backend = new EventEmitter();
+  const sales = [];
+  const date = new Date();
+  date.setDate(date.getDate() - 1);
+  date.setHours(12, 0, 0, 0);
+  for (let i = 0; i < 10; i++) {
+    sales.push({type: 'market.sell', date, market: {resourceType: 'O', amount: 1}});
+  }
+  const db = {
+    'market.orders': {find: () => [{resourceType: 'O', price: 3000, remainingAmount: 1}]},
+    'users.money': {find: () => sales, removeWhere() {}, insert: row => sales.push(row)}
+  };
+  const rows = [];
+  let release;
+  const blocked = new Promise(resolve => { release = resolve; });
+  let calls = 0;
+  const job = [3600, async function(options) {
+    calls++;
+    rows.length = 0;
+    if (options && options.scheduled) await blocked;
+    rows.push('O');
+  }];
+  sandbox.module.exports({backend, common: {storage: {db}}, cronjobs: {calcMarketStats: job}});
+  backend.emit('expressPostConfig');
+  const scheduled = job[1]({scheduled: true});
+  const seed = timers.shift()();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.strictEqual(calls, 1);
+  release();
+  await Promise.all([scheduled, seed]);
+  assert.strictEqual(calls, 2);
+  assert.deepStrictEqual(rows, ['O']);
+  const seeded = sales.filter(s => s.__seededBy === 'market-deals-seed');
+  assert.strictEqual(seeded.length, 140);
+  assert.strictEqual(new Set(seeded.map(s => s.date.toDateString())).size, 14);
+  assert(seeded.every(s => s.market.amount === 1000 && Math.abs(s.market.price - 3) < 0.151));
+  const yesterday = sales.filter(s => s.date.toDateString() === date.toDateString());
+  assert.strictEqual(yesterday.reduce((sum, s) => sum + s.market.amount, 0), 10010);
+  await timers.shift()();
+  assert.strictEqual(sales.length, 150);
+}
+
 async function test() {
+  await testMarketRebuilds();
   testCalendar();
   await testStartup();
   let now = new Date(2026, 2, 30, 8);
@@ -108,7 +159,7 @@ async function test() {
   const mod = sandbox.module.exports;
   const tag = 'market-deals-seed';
   const old = new Date(2026, 2, 27, 17);
-  const real = {type: 'market.sell', market: {resourceType: 'O'}, date: old};
+  const real = {type: 'market.sell', market: {resourceType: 'O', amount: 7}, date: old};
   let rows = [real, {...real, __seededBy: tag}, {...real, __seededBy: 'other'},
     {...real, date: new Date(2026, 2, 29, 22)}];
   const orders = [100, 300, 500, 90000, 80000].map((price, i) => ({
