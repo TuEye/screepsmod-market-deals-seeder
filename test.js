@@ -134,7 +134,70 @@ async function testMarketRebuilds() {
   assert.strictEqual(sales.length, 150);
 }
 
+async function testRetention() {
+  const timers = [];
+  const env = {};
+  const errors = [];
+  const logs = [];
+  const sandbox = {
+    module: {}, process: {env},
+    console: {log: line => logs.push(line), error: (msg, err) => errors.push(err)},
+    setTimeout: fn => timers.push(fn),
+    Date: class extends Date {
+      constructor(...args) { super(...(args.length ? args : [2026, 2, 30, 8])); }
+    }
+  };
+  vm.runInNewContext(fs.readFileSync(require.resolve('./index'), 'utf8'), sandbox);
+  const cutoff = new Date(2026, 1, 28); // March 29 is the latest eligible day.
+  const old = {type: 'market.sell', __seededBy: 'market-deals-seed', date: new Date(+cutoff - 1)};
+  const kept = [{...old, date: cutoff}, {...old, type: 'market.buy'},
+    {...old, __seededBy: 'another-mod'}, {type: old.type, date: old.date}];
+  let rows = [old, ...kept];
+  let deletes = 0;
+  let counts = 0;
+  function matches(query) {
+    const [marker, type, range] = query.$and;
+    return row => row.__seededBy === marker.__seededBy &&
+      row.type === type.type && row.date < range.date.$lt;
+  }
+  const money = {
+    find: () => [],
+    count(query) { counts++; return rows.filter(matches(query)).length; },
+    removeWhere(query) { deletes++; rows = rows.filter(row => !matches(query)(row)); }
+  };
+  const db = {'market.orders': {find: () => []}, 'users.money': money};
+  const backend = new EventEmitter();
+  sandbox.module.exports({backend, common: {storage: {db}}, cronjobs: {calcMarketStats: [3600, () => {}]}});
+  backend.emit('expressPostConfig');
+  const run = () => timers.shift()();
+  await run();
+  env.MARKET_SEED_RETENTION_DAYS = '0';
+  await run();
+  assert.strictEqual(errors.length, 0);
+  assert.strictEqual(logs.length, 2);
+  for (const bad of ['13', '-1', '1.5', 'abc', '', '9999999999999999999', '1000000000']) {
+    env.MARKET_SEED_RETENTION_DAYS = bad;
+    const previous = errors.length;
+    await run();
+    assert.strictEqual(errors.length, previous + 1);
+  }
+  assert.strictEqual(counts, 0);
+  assert.strictEqual(deletes, 0);
+  env.MARKET_SEED_RETENTION_DAYS = '30';
+  await run();
+  assert.deepStrictEqual(rows, kept);
+  assert(logs[2].endsWith('deleted=1'));
+  await run();
+  assert(logs[3].endsWith('deleted=0'));
+  assert.strictEqual(deletes, 1);
+  money.count = () => undefined;
+  await run();
+  assert.strictEqual(deletes, 1);
+  assert.strictEqual(logs.length, 4);
+}
+
 async function test() {
+  await testRetention();
   await testMarketRebuilds();
   testCalendar();
   await testStartup();
@@ -142,7 +205,7 @@ async function test() {
   const timers = [];
   const errors = [];
   const env = {
-    MARKET_SEED_DAYS: '2', MARKET_SEED_MIN_DEALS_PER_DAY: '3',
+    MARKET_SEED_DAYS: '2', MARKET_SEED_RETENTION_DAYS: '2', MARKET_SEED_MIN_DEALS_PER_DAY: '3',
     MARKET_SEED_AMOUNT_PER_DEAL: '7', MARKET_SEED_PRICE_SCALE: '100',
     MARKET_SEED_BLACKLIST: ' X, G '
   };
@@ -171,6 +234,10 @@ async function test() {
     find(query) {
       const range = query.$and[1].date;
       return rows.filter(r => r.date >= range.$gte && r.date < range.$lt);
+    },
+    count(query) {
+      return rows.filter(r => r.__seededBy === tag && r.type === 'market.sell' &&
+        r.date < query.$and[2].date.$lt).length;
     },
     removeWhere(query) {
       const [marker, type, range] = query.$and;
