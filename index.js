@@ -36,11 +36,29 @@ function midnight(now, offset) {
   return new Date(now.getFullYear(), now.getMonth(), now.getDate() + offset);
 }
 
-function dealDate(day, now) {
-  const end = Math.min(new Date(day).setHours(18), now.getTime());
-  const ten = new Date(day).setHours(10);
-  const start = end < ten ? day.getTime() : ten;
-  return new Date(start + Math.floor(Math.random() * (end - start + 1)));
+// Keep both the backend's local date and the ISO/UTC date on the same day.
+function windowFor(day) {
+  const utc = Date.UTC(day.getFullYear(), day.getMonth(), day.getDate());
+  // Use the later UTC equivalent of winter/summer 10:00. A stable opening
+  // keeps the oldest day inside 336 hours even when clocks fall back.
+  const year = day.getFullYear();
+  const offset = Math.max(new Date(year, 0, 1, 10).getTimezoneOffset(),
+    new Date(year, 6, 1, 10).getTimezoneOffset());
+  const start = Math.max(new Date(day).setHours(10), utc, utc + (600 + offset) * 60000);
+  const end = Math.min(new Date(day).setHours(18), utc + 86400000 - 1);
+  if (!(start <= end)) throw new Error('Invalid market day');
+  return {start, end};
+}
+
+function dealDate(range, now) {
+  const end = Math.min(range.end, now.getTime());
+  if (end < range.start) throw new Error('Market window has not opened');
+  return new Date(range.start + Math.floor(Math.random() * (end - range.start + 1)));
+}
+
+function nextRollover(now) {
+  const today = windowFor(now).start;
+  return now < today ? today : windowFor(midnight(now, 1)).start;
 }
 
 async function seed(config) {
@@ -57,11 +75,12 @@ async function seed(config) {
   if (!job || typeof job[1] !== 'function') throw new Error('calcMarketStats unavailable');
 
   const now = new Date();
-  const oldest = midnight(now, 1 - days);
+  const latest = midnight(now, now < windowFor(now).start ? -1 : 0);
+  const oldest = midnight(latest, 1 - days);
   if (!Number.isFinite(oldest.getTime())) throw new Error('Invalid retention window');
   const prices = medianPrices(await db['market.orders'].find({active: true}), blacklist);
 
-  // Count whole local days, including morning seeds and real sales outside 10–18.
+  // Count whole local days, including real sales outside 10–18.
   // Read before writing anything. Some storage adapters resolve errors as undefined.
   const sales = await money.find({$and: [
     {type: 'market.sell'}, {date: {$gte: oldest, $lt: midnight(now, 1)}}
@@ -80,12 +99,14 @@ async function seed(config) {
   let inserted = 0;
   for (const [resourceType, median] of prices) {
     for (let d = 0; d < days; d++) {
-      const day = midnight(now, -d);
+      const day = midnight(latest, -d);
       const have = counts.get(resourceType + ':' + day.getTime()) || 0;
+      if (have >= minimum) continue;
+      const range = windowFor(day);
       for (let i = have; i < minimum; i++) {
         const price = median / scale * (0.95 + Math.random() * 0.1);
         await money.insert({
-          user: 'system', type: 'market.sell', date: dealDate(day, now),
+          user: 'system', type: 'market.sell', date: dealDate(range, now),
           change: amount * price, market: {resourceType, amount, price}, __seededBy: TAG
         });
         inserted++;
@@ -96,21 +117,91 @@ async function seed(config) {
   console.log('[market-deals-seed] Done. resources=' + prices.size + ' inserted=' + inserted);
 }
 
+// A fresh request/reply avoids trusting a persisted flag from an earlier boot.
+const REQUEST = TAG + ':waiting';
+const REPLY = TAG + ':ready';
+
+function waitForBackend(bus) {
+  return new Promise(resolve => {
+    const id = process.pid + '-' + Date.now() + '-' + Math.random();
+    let done = false;
+    function finish(reason) {
+      if (done) return;
+      done = true;
+      clearTimeout(timeout);
+      clearInterval(poll);
+      if (reason) console.error('[market-deals-seed] Starting without history:', reason);
+      resolve();
+    }
+    const timeout = setTimeout(() => finish('backend timeout'), 90000);
+    const poll = setInterval(request, 500);
+    async function request() {
+      try {
+        await bus.publish(REQUEST, id);
+      } catch (error) {
+        finish(error);
+      }
+    }
+    Promise.resolve().then(() => bus.subscribe(REPLY, message => {
+      if (message === id) finish();
+      if (message === id + ':failed') finish('seed failed');
+    })).then(request, finish);
+  });
+}
+
+function installStartupGate(config) {
+  const engine = config.engine;
+  if (!engine || !engine.once || registered.has(engine)) return;
+  registered.add(engine);
+  engine.once('init', role => {
+    if (role !== 'main' && role !== 'runner') return;
+    const queue = engine.driver && engine.driver.queue;
+    const bus = config.common.storage.pubsub;
+    if (!queue || !queue.create || !bus) return;
+    // Screeps 4.3.4 awaits creation of the users queue in both loops.
+    // Hold main too so its tick watchdog cannot reset the queue while waiting.
+    const create = queue.create;
+    queue.create = function gated(name, ...args) {
+      if (name !== 'users') return create.call(this, name, ...args);
+      if (queue.create === gated) queue.create = create;
+      return waitForBackend(bus).then(() => create.call(this, name, ...args));
+    };
+  });
+}
+
 module.exports = function(config) {
-  const backend = config && config.backend;
+  if (!config) return;
+  installStartupGate(config);
+  const backend = config.backend;
   if (!backend || typeof backend.once !== 'function' || registered.has(backend)) return;
   registered.add(backend);
 
+  let status = 'pending';
   async function run() {
+    status = 'pending';
+    const next = nextRollover(new Date());
     try {
       await seed(config);
+      status = 'ready';
     } catch (error) {
+      status = 'failed';
       console.error('[market-deals-seed] ERROR', error);
     } finally {
-      setTimeout(run, INTERVAL);
+      // Also run at the daily rollover, even when the previous pass crossed it.
+      const delay = Math.min(INTERVAL, next - Date.now());
+      setTimeout(run, Math.max(1000, delay));
     }
   }
 
-  // Storage is connected here. Give the backend its first cron tick before seeding.
-  backend.once('expressPostConfig', () => setTimeout(run, 2000));
+  backend.once('expressPostConfig', () => {
+    const bus = config.common.storage.pubsub;
+    if (bus) {
+      Promise.resolve().then(() => bus.subscribe(REQUEST, id => {
+        if (status === 'pending') return;
+        Promise.resolve().then(() => bus.publish(REPLY, status === 'ready' ? id : id + ':failed'))
+          .catch(error => console.error('[market-deals-seed] Reply failed', error));
+      })).catch(error => console.error('[market-deals-seed] Subscribe failed', error));
+    }
+    setTimeout(run, 2000);
+  });
 };
