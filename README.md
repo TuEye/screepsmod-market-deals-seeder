@@ -49,8 +49,13 @@ lock between independent backend instances.
 - For each eligible resource, take the median price across active buy and sell
   orders with a positive price and positive `remainingAmount`. Divide by the
   price scale to convert to credits and apply up to ±5% random variation.
-- Count all sales, including real sales, by local calendar day. Fill only the
-  shortfall. A failed or invalid sales query aborts the run before any writes.
+- Count real and seeded sales by resource and local date. Add full-size
+  synthetic sales until both the count and total volume reach their minimums.
+  Minimum volume equals `MARKET_SEED_MIN_DEALS_PER_DAY` times
+  `MARKET_SEED_AMOUNT_PER_DEAL`. By default, ten real sales of one unit each
+  receive ten additional sales of 1000 units each (20 sales, 10010 units).
+  Overshoot is possible because each synthetic sale has the configured size.
+  A failed or invalid sales query aborts the run before any writes.
 - Use the most recent 14 eligible dates by default. Before today's opening
   these end yesterday. At opening, the window advances to include today.
   Real sales today may also appear before opening.
@@ -63,6 +68,8 @@ lock between independent backend instances.
   the oldest retained day. Existing excess or future rows inside the retention
   window are not rewritten. New rows use the same marker and user `system`.
 - After a successful pass, invoke the backend's `calcMarketStats` cron function.
+  Scheduled and on-demand rebuilds use the same serial queue inside a single
+  backend so the delete and insert phases cannot overlap.
   Its own lookback (14 days in @screeps/backend 3.3.3) is independent of DAYS.
 
 ## Environment
@@ -81,9 +88,21 @@ seeder and backend group by backend-local date. Keep the server time zone
 consistent across restarts. New seeds use matching local and UTC dates.
 Existing timestamps and real sales are left intact.
 
-Numeric values must be positive safe integers. The shorter names `DAYS`,
-`MIN_DEALS_PER_DAY`, `AMOUNT_PER_DEAL` and `PRICE_SCALE` also work.
-Prefixed names take precedence. Restart the backend after changes.
+Numeric values must be positive safe integers. Only variables prefixed with
+`MARKET_SEED_` are read. Rename any unprefixed settings from earlier test
+builds and restart the backend after changes.
+
+## Release candidates
+
+Install the published candidate with `npm install screepsmod-market-deals-seeder@rc`.
+The default install follows `latest`.
+
+For maintainers, use version `X.Y.Z-rc.N` and mark the corresponding GitHub
+release as a pre-release. For stable releases use `X.Y.Z` and clear that flag.
+The tag must match the package version, optionally with a leading `v`.
+The publish workflow checks the tag and flag and rejects other suffixes.
+Manual workflow runs publish according to the checked-out package version,
+validating the Git tag if triggered on a tag.
 
 ## Development
 
