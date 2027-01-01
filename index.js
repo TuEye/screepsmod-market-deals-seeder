@@ -44,6 +44,8 @@ function dealDate(day, now) {
 }
 
 async function seed(config) {
+  // Recommended maximum: 14 local days. Backend 3.3.3 reads only the last
+  // 336 hours. Higher values retain extra sales without extending its history.
   const days = setting('DAYS', 14);
   const minimum = setting('MIN_DEALS_PER_DAY', 10);
   const amount = setting('AMOUNT_PER_DEAL', 1000);
