@@ -11,6 +11,8 @@ permissions:
 
 jobs:
   publish:
+    outputs:
+      version: ${{ steps.channel.outputs.version }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
@@ -40,9 +42,35 @@ jobs:
             throw new Error('GitHub pre-release status and package version disagree');
           }
           require('fs').appendFileSync(process.env.GITHUB_OUTPUT, 'tag=' + (rc ? 'rc' : 'latest') + '\n');
+          require("fs").appendFileSync(process.env.GITHUB_OUTPUT, "version=" + version + "\n");
           NODE
       - run: npm ci
       - run: npm run build --if-present
       - run: npm run lint
       - run: npm test
       - run: npm publish --tag "${{ steps.channel.outputs.tag }}"
+
+  verify-launcher:
+    needs: publish
+    if: needs.publish.outputs.version == '0.2.0'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - name: Wait for registry visibility
+        run: |
+          for attempt in {1..30}; do
+            if [[ "$(npm view screepsmod-market-deals-seeder@0.2.0 version --prefer-online --fetch-retries=0)" == 0.2.0 ]]; then
+              exit 0
+            fi
+            sleep 30
+          done
+          echo "::error::Version unavailable. Re-run only this verification job after npm validation."
+          exit 1
+      - run: bash .github/scripts/verify-launcher.sh
