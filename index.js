@@ -4,17 +4,21 @@ const TAG = 'market-deals-seed';
 const INTERVAL = 12 * 60 * 60 * 1000;
 const registered = new WeakSet();
 
-function setting(name, fallback) {
+const ORDER_CHECK = 5 * 60 * 1000;
+const STARTUP_WAIT = 30000;
+const RETRY = 2000;
+
+function setting(name, fallback, maximum = Infinity) {
   const key = 'MARKET_SEED_' + name;
   const raw = process.env[key];
-  if (raw === undefined) return fallback;
-  if (name === 'RETENTION_DAYS') {
-    if (!/^\d+$/.test(raw)) throw new Error(key + ' must be a non-negative decimal integer');
-    if (Number(raw) === 0) return 0;
-  }
+  if (raw === undefined || !raw.trim()) return fallback;
   const value = Number(raw);
-  if (!Number.isSafeInteger(value) || value <= 0) {
-    throw new Error(key + ' must be a positive integer');
+  if (raw !== raw.trim() || !/^\d+$/.test(raw) || !Number.isSafeInteger(value) || (!value && fallback !== 0)) {
+    throw new Error(key + ' must be a ' + (fallback ? 'positive' : 'non-negative') + ' decimal integer');
+  }
+  if (value > maximum) {
+    console.warn('[market-deals-seed] ' + key + ' capped at ' + maximum);
+    return maximum;
   }
   return value;
 }
@@ -80,18 +84,21 @@ async function prune(money, cutoff) {
   return before;
 }
 
-async function seed(config) {
-  // Recommended maximum: 14 local days. Backend 3.3.3 reads only the last
-  // 336 hours. Higher values retain extra sales without extending its history.
-  const days = setting('DAYS', 14);
+function settings() {
+  const days = setting('DAYS', 14, 14);
   const retention = setting('RETENTION_DAYS', 0);
   if (retention && retention < days) {
     throw new Error('MARKET_SEED_RETENTION_DAYS must be 0 or at least MARKET_SEED_DAYS');
   }
-  const minimum = setting('MIN_DEALS_PER_DAY', 10);
+  const minimum = setting('MIN_DEALS_PER_DAY', 10, 1000);
   const amount = setting('AMOUNT_PER_DEAL', 1000);
   const scale = setting('PRICE_SCALE', 1000);
-  const blacklist = new Set((process.env.MARKET_SEED_BLACKLIST || '').split(',').map(s => s.trim()));
+  const blacklist = new Set((process.env.MARKET_SEED_BLACKLIST || '').split(',').map(s => s.trim()).filter(Boolean));
+  return {days, retention, minimum, amount, scale, blacklist};
+}
+
+async function seed(config, options, prices, startup) {
+  const {days, retention, minimum, amount, scale} = options;
   const db = config.common.storage.db;
   const money = db['users.money'];
   const job = config.cronjobs && config.cronjobs.calcMarketStats;
@@ -104,7 +111,6 @@ async function seed(config) {
   if (!Number.isFinite(oldest.getTime()) || (cutoff && !Number.isFinite(cutoff.getTime()))) {
     throw new Error('Invalid calendar window');
   }
-  const prices = medianPrices(await db['market.orders'].find({active: true}), blacklist);
 
   // Count whole local days, including real sales outside 10–18.
   // Read before writing anything. Some storage adapters resolve errors as undefined.
@@ -144,7 +150,7 @@ async function seed(config) {
       }
     }
   }
-  await job[1]();
+  if (startup || inserted || deleted) await job[1]();
   console.log('[market-deals-seed] Done. resources=' + prices.size + ' inserted=' + inserted + ' deleted=' + deleted);
 }
 
@@ -223,20 +229,58 @@ module.exports = function(config) {
   registered.add(backend);
 
   let status = 'pending';
+  let started;
+  let startup = true;
+  let warned = false;
+  let options;
+  let fullDue = 0;
+  let covered = new Set();
+
+  // A single timer prevents overlapping passes. Discovery must not move
+  // the deadline for the next regular run or the local day rollover.
   async function run() {
-    status = 'pending';
-    const next = nextRollover(new Date());
     try {
-      await seed(config);
-      status = 'ready';
+      if (!options) options = settings();
+      const orders = await config.common.storage.db['market.orders'].find({active: true});
+      const prices = medianPrices(orders, options.blacklist);
+      const now = new Date();
+      if (!prices.size && !warned) {
+        console.warn('[market-deals-seed] no orders yet, retrying');
+        warned = true;
+      }
+      if (prices.size) warned = false;
+      if (startup && !prices.size && now - started < STARTUP_WAIT) {
+        setTimeout(run, Math.min(RETRY, STARTUP_WAIT - (now - started)));
+        return;
+      }
+
+      const regular = startup || now >= fullDue;
+      if (regular || [...prices.keys()].some(resource => !covered.has(resource))) {
+        // With no orders, release the initial gate at the end of the polling
+        // window. Do not clear the existing statistics just to rebuild nothing.
+        if (startup && !prices.size) {
+          status = 'ready';
+          console.log('[market-deals-seed] no orders after ' + Math.round((now - started) / 1000) +
+            ' s; releasing startup gate');
+        } else {
+          status = 'pending';
+        }
+        if (prices.size || options.retention) await seed(config, options, prices, startup && prices.size > 0);
+        covered = new Set(prices.keys());
+        if (regular) fullDue = Math.min(Date.now() + INTERVAL, nextRollover(now));
+        status = 'ready';
+        if (startup && prices.size) {
+          const seconds = Math.round((Date.now() - started) / 1000);
+          console.log('[market-deals-seed] history ready after ' + seconds + ' s');
+        }
+      }
     } catch (error) {
       status = 'failed';
       console.error('[market-deals-seed] ERROR', error);
-    } finally {
-      // Also run at the daily rollover, even when the previous pass crossed it.
-      const delay = Math.min(INTERVAL, next - Date.now());
-      setTimeout(run, Math.max(1000, delay));
+      if (fullDue <= Date.now()) fullDue = Date.now() + ORDER_CHECK;
     }
+    startup = false;
+    setTimeout(run, Math.max(1, Math.min(ORDER_CHECK, fullDue - Date.now())));
   }
 
   backend.once('expressPostConfig', () => {
@@ -249,6 +293,7 @@ module.exports = function(config) {
           .catch(error => console.error('[market-deals-seed] Reply failed', error));
       })).catch(error => console.error('[market-deals-seed] Subscribe failed', error));
     }
-    setTimeout(run, 2000);
+    started = Date.now();
+    setTimeout(run, RETRY);
   });
 };
