@@ -1,5 +1,9 @@
 # Market seeder verification
 
+See the final section for results with startup coordination.
+
+## Baseline before startup coordination
+
 Tested index.js at 34d4bea on a fresh local Screeps 4.3.4 world with Node
 24.24.0, @screeps/launcher 4.2.1, @screeps/backend 3.3.3, screepsmod-mongo
 2.13.3, MongoDB 7.0.14 and Redis 7.2.5. The launcher started one backend,
@@ -62,7 +66,7 @@ The 12-hour timer, early morning and error cases were exercised with simulated
 time/storage in npm test. No multi-backend deployment, live Steam login or
 repair of historical duplicates was tested.
 
-## Runner cache follow-up
+## Reproduction before startup coordination
 
 With @screeps/driver 5.3.0, submitted
 `JSON.stringify(Game.market.getHistory("KHO2"))` through the real
@@ -79,7 +83,33 @@ after the backend completion log and database checks.
 
 The staged test used a launcher executable wrapper to wait for the backend
 completion log before executing main, runner and processors. The wrapper was
-part of the local test fixture. The mod itself does not change launch order.
+part of the local test fixture. The earlier revision did not coordinate startup.
 The unmodified combined launcher can still require a second start. The
 three-hour cache lifetime was verified in driver/lib/runtime/data.js, not
 by waiting three hours.
+
+## Results with startup coordination (0.2.0 branch)
+
+Used the simultaneous official launcher on separately initialized worlds
+with the same fixture, six processors, one runner, MongoDB and Redis. No
+staging wrapper, simulation pause or driver patch. Submitted the same KHO2
+console expression as above. Each game response contained 14 distinct
+dates with 10 transactions each.
+
+| Server zone and local check time | Startup | New sales | First and last KHO2 dates |
+| --- | --- | ---: | --- |
+| Berlin, Jan 1 at 17:16 | First | 11760 | Dec 19 – Jan 1 |
+| Berlin, Jan 1 at 17:16 | Restart | 0 | Dec 19 – Jan 1 |
+| Honolulu, Jan 1 at 06:15 | First | 11760 | Dec 18 – Dec 31 |
+| Singapore, Jan 2 at 00:16 | First | 11760 | Dec 19 – Jan 1 |
+
+All four checks found 1176 unique statistics rows for 84 resources, 11760
+tagged sales, 10 per resource/day and no future timestamps. Both early-start
+checks also compared the local and UTC year, month and day of every sale.
+Singapore was already on January 2 while UTC was still January 1.
+No startup timeout or main loop reset was logged.
+
+Ran the standalone tests in UTC, Europe/Berlin, America/New_York,
+Pacific/Kiritimati, Pacific/Honolulu and Australia/Adelaide. These include
+simulated clock changes, stale acknowledgements and a timeout. Long-running
+cache expiry, multi-backend installations and other drivers remain untested.
