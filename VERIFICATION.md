@@ -222,10 +222,10 @@ version lookup timed out; the test used the preinstalled Node 24.24.0
 and completed successfully.
 
 The publish workflow has a separate post-publish verification job for
-0.2.0. It waits for the public npm registry to expose the new version and
+0.2.0-rc.3 and 0.2.0. It waits for the public npm registry to expose the new version and
 tests the upgrade with the official launcher and Yarn. It can be rerun
 independently if registry validation takes longer than the wait window.
-This public-registry test is pending until the stable release is published.
+The public-registry tests for the new candidate and the stable release are pending until each is published.
 
 ### Remaining limitations
 
