@@ -33,7 +33,7 @@ your existing configuration, preserving other entries):
 mods:
   - screepsmod-market-deals-seeder
 extraPackages:
-  screepsmod-market-deals-seeder: "0.2.0"
+  screepsmod-market-deals-seeder: "0.2.0-rc.3"
 ```
 
 Remove any conflicting seeder entry from `pinnedPackages`, and stop the
@@ -44,7 +44,7 @@ server before applying the configuration. From the launcher working directory:
 node -p "require('./node_modules/screepsmod-market-deals-seeder/package.json').version"
 ```
 
-The version check should print `0.2.0`. Restart normally after a successful
+The version check should print `0.2.0-rc.3`. Use `0.2.0` instead once the stable release is published. Restart normally after a successful
 apply. No manual edit to `yarn.lock` or removal of the entire lockfile is
 needed. The launcher writes `extraPackages` into direct dependencies,
 whereas `pinnedPackages` becomes Yarn resolutions
@@ -54,7 +54,7 @@ This upgrade path was tested using launcher v1.17.0, Yarn 1.22.22 and a
 local test registry containing 0.1.0 and the prepared 0.2.0 package. The
 same procedure was also verified from 0.1.0 to 0.2.0-rc.2 using the public
 npm registry. The release workflow repeats the test against npm after
-0.2.0 becomes available. See the [verification report](https://github.com/TuEye/screepsmod-market-deals-seeder/blob/v0.2.0/VERIFICATION.md)
+RC.3 and the stable 0.2.0 become available. See the [verification report](https://github.com/TuEye/screepsmod-market-deals-seeder/blob/v0.2.0-rc.3/VERIFICATION.md)
 for the test scope.
 
 ## Prerequisites: active orders
@@ -194,7 +194,7 @@ db['users.money'].removeWhere({__seededBy:'market-deals-seed'})
 This removes **all** rows with the exact marker, regardless of age or type.
 Only use it if you intend to delete the entire marked history. To restrict
 the reset to marked sales, add `type: 'market.sell'` to the predicate.
-Restart with 0.2.0 to regenerate history from available active orders.
+Restart with 0.2.0-rc.3 or later to regenerate history from available active orders.
 Keep retention disabled if you want to preserve existing raw sales.
 
 ## Release candidates
