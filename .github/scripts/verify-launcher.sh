@@ -14,7 +14,7 @@ curl -fsSL --retry 3 https://github.com/screepers/screeps-launcher/releases/down
 echo 'd665eadcafad02e8424062ee8cbc45f2e5180c845c526cf700c5f7075a01d5d9  launcher' | sha256sum -c -
 chmod +x launcher
 
-# Reproduce a wildcard locked to 0.1.0 using a cache containing only that release.
+# Lock a wildcard to cached 0.1.0.
 export YARN_REGISTRY=https://registry.npmjs.org
 echo '{"private":true,"dependencies":{"screepsmod-market-deals-seeder":"0.1.0"}}' >package.json
 deps/yarn/bin/yarn install --ignore-scripts
@@ -24,7 +24,7 @@ grep -F 'screepsmod-market-deals-seeder@*:' yarn.lock
 version() { node -p "require('./node_modules/screepsmod-market-deals-seeder/package.json').version"; }
 test "$(version)" = 0.1.0
 
-# Only dependency resolution and mods.json are under test. Avoid a native engine build.
+# Stub the engine: test resolution and mods.json only.
 echo '{"name":"screeps","version":"4.3.4"}' >fixture/package.json
 cat >config.yml <<CONFIG
 nodeVersion: $(node -v)
