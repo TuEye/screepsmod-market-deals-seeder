@@ -236,3 +236,20 @@ The RC.2 results above are the maintainer's reported results, not a new
 live test. Late orders are handled even on already running servers, but
 an already loaded runner cache can retain old history for up to three hours.
 The native backend statistics rebuild is not atomic for readers.
+
+## Release workflow preflight
+
+The manual Actions workflow separates preflight, GitHub release creation,
+and npm publication. Preflight packs the tested package into a retained
+artifact. Release creation is blocked until preflight succeeds. npm
+publication is blocked until the GitHub release job succeeds (or the
+legacy/manual-tag path already has a tag). Only the publish job receives
+npm OIDC permissions.
+
+Validated the workflow with actionlint, a clean npm ci, lint, unit tests,
+npm pack and npm publish --dry-run of the resulting tarball. Exercised
+the tag/release helper using a temporary local bare Git repository and a
+mock GitHub CLI: an RC tag, retry without duplicate creation, rejection of
+a tag pointing to a different commit, and retry after a simulated stable
+release-creation failure. No GitHub release or npm publication was
+performed during these tests; the live workflow still needs a first run.
