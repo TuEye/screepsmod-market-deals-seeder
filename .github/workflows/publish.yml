@@ -13,12 +13,36 @@ jobs:
   publish:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
         with:
-          node-version: 20
+          node-version: 24
           registry-url: https://registry.npmjs.org
+          package-manager-cache: false
+      - name: Validate release and select npm channel
+        id: channel
+        env:
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+          PRERELEASE: ${{ github.event.release.prerelease }}
+        run: |
+          node <<'NODE'
+          const { version } = require('./package.json');
+          const { GITHUB_EVENT_NAME, GITHUB_REF_TYPE, GITHUB_REF_NAME, RELEASE_TAG, PRERELEASE } = process.env;
+          const match = /^(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)(-rc\.(?:0|[1-9]\d*))?$/.exec(version);
+          if (!match) throw new Error('Expected X.Y.Z or X.Y.Z-rc.N');
+          const rc = Boolean(match[1]);
+          const release = GITHUB_EVENT_NAME === 'release';
+          const tag = release ? RELEASE_TAG : GITHUB_REF_TYPE === 'tag' ? GITHUB_REF_NAME : null;
+          if (tag !== null && tag !== version && tag !== 'v' + version) {
+            throw new Error('Git tag and package version disagree');
+          }
+          if (release && PRERELEASE !== String(rc)) {
+            throw new Error('GitHub pre-release status and package version disagree');
+          }
+          require('fs').appendFileSync(process.env.GITHUB_OUTPUT, 'tag=' + (rc ? 'rc' : 'latest') + '\n');
+          NODE
       - run: npm ci
       - run: npm run build --if-present
-      - run: npm run test --if-present
-      - run: npm publish
+      - run: npm run lint
+      - run: npm test
+      - run: npm publish --tag "${{ steps.channel.outputs.tag }}"
