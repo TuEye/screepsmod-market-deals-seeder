@@ -8,6 +8,10 @@ function setting(name, fallback) {
   const key = 'MARKET_SEED_' + name;
   const raw = process.env[key];
   if (raw === undefined) return fallback;
+  if (name === 'RETENTION_DAYS') {
+    if (!/^\d+$/.test(raw)) throw new Error(key + ' must be a non-negative decimal integer');
+    if (Number(raw) === 0) return 0;
+  }
   const value = Number(raw);
   if (!Number.isSafeInteger(value) || value <= 0) {
     throw new Error(key + ' must be a positive integer');
@@ -61,10 +65,29 @@ function nextRollover(now) {
   return now < today ? today : windowFor(midnight(now, 1)).start;
 }
 
+// Some adapters return no deletion count. Check the same narrow predicate
+// before and after removal to avoid reporting success on a swallowed error.
+async function prune(money, cutoff) {
+  const filter = {$and: [
+    {__seededBy: TAG}, {type: 'market.sell'}, {date: {$lt: cutoff}}
+  ]};
+  const before = await money.count(filter);
+  if (!Number.isSafeInteger(before) || before < 0) throw new Error('Invalid retention count');
+  if (!before) return 0;
+  await money.removeWhere(filter);
+  const remaining = await money.count(filter);
+  if (remaining !== 0) throw new Error('Seed cleanup incomplete or could not be verified');
+  return before;
+}
+
 async function seed(config) {
   // Recommended maximum: 14 local days. Backend 3.3.3 reads only the last
   // 336 hours. Higher values retain extra sales without extending its history.
   const days = setting('DAYS', 14);
+  const retention = setting('RETENTION_DAYS', 0);
+  if (retention && retention < days) {
+    throw new Error('MARKET_SEED_RETENTION_DAYS must be 0 or at least MARKET_SEED_DAYS');
+  }
   const minimum = setting('MIN_DEALS_PER_DAY', 10);
   const amount = setting('AMOUNT_PER_DEAL', 1000);
   const scale = setting('PRICE_SCALE', 1000);
@@ -77,7 +100,10 @@ async function seed(config) {
   const now = new Date();
   const latest = midnight(now, now < windowFor(now).start ? -1 : 0);
   const oldest = midnight(latest, 1 - days);
-  if (!Number.isFinite(oldest.getTime())) throw new Error('Invalid retention window');
+  const cutoff = retention ? midnight(latest, 1 - retention) : null;
+  if (!Number.isFinite(oldest.getTime()) || (cutoff && !Number.isFinite(cutoff.getTime()))) {
+    throw new Error('Invalid calendar window');
+  }
   const prices = medianPrices(await db['market.orders'].find({active: true}), blacklist);
 
   // Count whole local days, including real sales outside 10–18.
@@ -97,9 +123,7 @@ async function seed(config) {
     totals.set(key, total);
   }
 
-  await money.removeWhere({$and: [
-    {__seededBy: TAG}, {type: 'market.sell'}, {date: {$lt: oldest}}
-  ]});
+  const deleted = cutoff ? await prune(money, cutoff) : 0;
   let inserted = 0;
   for (const [resourceType, median] of prices) {
     for (let d = 0; d < days; d++) {
@@ -121,7 +145,7 @@ async function seed(config) {
     }
   }
   await job[1]();
-  console.log('[market-deals-seed] Done. resources=' + prices.size + ' inserted=' + inserted);
+  console.log('[market-deals-seed] Done. resources=' + prices.size + ' inserted=' + inserted + ' deleted=' + deleted);
 }
 
 // A fresh request/reply avoids trusting a persisted flag from an earlier boot.
