@@ -158,3 +158,81 @@ Only the expired sale with our marker disappeared. The test adapter emitted
 a deprecation notice for its MongoDB collection.count implementation.
 Standalone tests also cover invalid retention, a failed count, equal seed
 and retention windows, and the morning cutoff across a DST transition.
+
+## 0.2.0 final preparation
+
+### RC.2 external test (reported by the maintainer)
+
+Screeps 4.3.4, Node 24, MongoDB 4.4, Redis, screepsmod-auth, -mongo,
+-admin-utils, -dynamicmarket, -history and additional custom mods. RC.2
+was loaded as a local copy of the published index.js.
+
+- With empty statistics, 1176 rows (84 resources × 14 dates) were visible
+  on the first tick. The startup gate held main and runner for about 24 s.
+- Only the backend wrote seed sales (11486 inserts); restarting added and
+  deleted nothing.
+- Retention of 30 days removed only the expired own marked sale, keeping
+  the boundary day, unmarked and differently marked sales, and buys.
+- All six environment settings were checked in simulation, only retention
+  live. Invalid settings produced errors without writes.
+- A fresh world without orders did not crash.
+
+### Final regression suite
+
+On Node 24.24.0, the standalone tests and ESLint pass. The tests use fake
+timers and storage adapters for these new features:
+
+- Empty and whitespace-only settings use defaults, and padded numbers,
+  exponent notation, fractions, negatives and hexadecimal notation fail
+  validation. Both caps (14 days and 1000 deals) emit a warning.
+- Startup polls 15 times at 2 s intervals with no usable orders; it
+  acknowledges the gate at 30 s, does not scan sales or rebuild statistics
+  if retention is disabled, and warns once. Orders becoming eligible at
+  6 s release the gate after the initial rebuild.
+- Subsequent 5-minute checks detect newly eligible resources and ignore
+  blacklisted or empty orders. An unchanged scan does not read sales or
+  rebuild stats. Regular runs must still occur at 12 h and at the next
+  daily opening; no-op passes leave statistics alone.
+- The initial pass with orders rebuilds statistics even if the existing
+  sales already meet the targets. Late resource discovery with sufficient
+  sales does not rebuild unnecessarily.
+
+The complete test suite passes in UTC, Europe/Berlin, America/New_York,
+Pacific/Kiritimati, Pacific/Honolulu and Australia/Adelaide. These are
+simulated calendar and timing checks, not a 12-hour live server test.
+
+### screeps-launcher upgrade
+
+Tested launcher v1.17.0 (official Linux amd64 release binary, verified
+SHA-256), Yarn 1.22.22, a local test registry with the published 0.1.0 and
+the local 0.2.0 tarball, and stub packages for the Screeps engine and
+ancillary dependencies. Starting from a lockfile with the seeder locked
+at 0.1.0, keeping it in mods and setting the direct dependency through
+extraPackages to 0.2.0 (without a conflicting pinnedPackages entry)
+installed 0.2.0 on apply and retained it on a second apply. Checked the
+installed manifest, yarn.lock, and mods.json. This covers actual launcher
+dependency resolution, not engine startup.
+
+Repeated the release verification script against the real public npm
+registry, substituting 0.2.0-rc.2 for the not-yet-published stable release.
+Confirmed the old wildcard lock resolved to 0.1.0 before applying the
+configuration. Both apply calls installed or retained 0.2.0-rc.2, and the
+lockfile and mods.json checks passed. The launcher's optional nodejs.org
+version lookup timed out; the test used the preinstalled Node 24.24.0
+and completed successfully.
+
+The publish workflow has a separate post-publish verification job for
+0.2.0. It waits for the public npm registry to expose the new version and
+tests the upgrade with the official launcher and Yarn. It can be rerun
+independently if registry validation takes longer than the wait window.
+This public-registry test is pending until the stable release is published.
+
+### Remaining limitations
+
+No live server run of the final 0.2.0 changes, 12-hour run, daily rollover,
+alternate market mod (including screepsmod-market), other mod combinations,
+multi-backend deployment, or full production npm upgrade has been verified.
+The RC.2 results above are the maintainer's reported results, not a new
+live test. Late orders are handled even on already running servers, but
+an already loaded runner cache can retain old history for up to three hours.
+The native backend statistics rebuild is not atomic for readers.
