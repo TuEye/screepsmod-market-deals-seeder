@@ -113,3 +113,29 @@ Ran the standalone tests in UTC, Europe/Berlin, America/New_York,
 Pacific/Kiritimati, Pacific/Honolulu and Australia/Adelaide. These include
 simulated clock changes, stale acknowledgements and a timeout. Long-running
 cache expiry, multi-backend installations and other drivers remain untested.
+
+## RC regression checks
+
+Reproduced against branch commit 2aecdfd before modifying the mod. On an
+initialized test world, loaded 100000 unmarked market sales across 84
+resources and 14 dates. One resource/date had ten sales of one unit each.
+To reproduce an overlap deterministically, the test fixture held the first
+backend statistics read for six seconds after the initial delete. The
+calculation itself used @screeps/backend 3.3.3. Checked after both passes.
+
+| Build and run | Stats rows | Unique pairs | Duplicates | Smallest volume |
+| --- | ---: | ---: | ---: | ---: |
+| Before, normal | 1176 | 1176 | 0 | 10 |
+| Before, delayed restart | 2352 | 1176 | 1176 | 10 |
+| RC, normal | 1176 | 1176 | 0 | 10010 |
+| RC, delayed restart | 1176 | 1176 | 0 | 10010 |
+
+The normal run alone did not reproduce duplicates. All 100000 unmarked rows
+remained. The RC added ten marked sales on the first run and zero on restart.
+With only the four unprefixed numeric variables set to 1, 2, 3 and 4, the old
+settings reader returned those values. The new reader returned 14, 10, 1000
+and 1000. Standalone tests cover all three regressions.
+
+Validated the publishing workflow with actionlint and nine local channel
+selection cases. npm publish was exercised only in dry-run mode. Live
+GitHub Actions credentials and npm publication were not tested.
