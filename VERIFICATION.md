@@ -1,45 +1,36 @@
-# Market seeder verification
+# Verification
 
-See the final section for results with startup coordination.
+## Local server fixture
 
-## Baseline before startup coordination
+Screeps 4.3.4, Node 24.24.0, @screeps/launcher 4.2.1, @screeps/backend 3.3.3,
+@screeps/driver 5.3.0, screepsmod-mongo 2.13.3, MongoDB 7.0.14, Redis 7.2.5;
+one backend, one main, one runner, six processors.
 
-Tested index.js at 34d4bea on a fresh local Screeps 4.3.4 world with Node
-24.24.0, @screeps/launcher 4.2.1, @screeps/backend 3.3.3, screepsmod-mongo
-2.13.3, MongoDB 7.0.14 and Redis 7.2.5. The launcher started one backend,
-one main process, one runner and six processors. All nine reported database
-readiness on each launch. Only the backend logged a completed seed.
+A completely empty DB failed before seeding (main skipped import; expandStrongholds
+lacked terrain data). Main imported and upgraded the world alone, then stopped.
+Fixture: one active sell order per RESOURCES_ALL (price 3000, remainingAmount
+100000), no seeded sales. Steam API readiness stubbed; engine, storage and
+calcMarketStats unmodified.
 
-## Setup and scope
+### Initial fix (34d4bea)
 
-The initial simultaneous launch against a completely empty database failed
-before seeding. Main skipped the world import and the backend failed reading
-missing terrain data in expandStrongholds. For the measured runs, main first
-imported the fresh world and completed its database upgrades alone, then stopped.
-The import fixture contained one active sell order per RESOURCES_ALL entry
-(price 3000, remainingAmount 100000), with no seeded sales. Steam API readiness
-was stubbed locally. Storage, the engine and calcMarketStats ran unmodified.
+Official launcher, defaults; log polled each second, then queried MongoDB.
+Restart reused MongoDB/Redis. Times exclude import. All nine processes
+reported DB readiness; only the backend completed a seed.
 
-Started all processes via the official launcher with default seed settings.
-Polled the backend log once per second, then queried MongoDB. Stopped the
-launcher and started it again on the same MongoDB and Redis instances.
-Times below are from launcher start to observing completion, excluding import.
-
-| Measurement | First launch | Restart |
+| Measurement | First | Restart |
 | --- | ---: | ---: |
 | Seconds | 13 | 6 |
-| Backend reported inserts | 11760 | 0 |
-| Tagged users.money rows | 11760 | 11760 |
+| Inserted | 11760 | 0 |
+| Tagged sales | 11760 | 11760 |
 | Resource/local day groups | 1176 | 1176 |
-| Minimum / maximum sales per group | 10 / 10 | 10 / 10 |
+| Min/max sales per group | 10/10 | 10/10 |
 | Future timestamps | 0 | 0 |
-| Active resources missing from market.stats | 0 of 84 | 0 of 84 |
-| Distinct resource/date pairs in market.stats | 1176 | 1176 |
-| Total market.stats rows | 1176 | 1176 |
+| Active resources missing from stats | 0 of 84 | 0 of 84 |
+| Unique/total stats rows | 1176/1176 | 1176/1176 |
 
-The check iterated every active resource and each local date from today back
-13 days and asserted exactly ten tagged rows for each pair. The checks below
-can also be run in mongosh on the same fixture in the server time zone.
+The check asserted 10 tagged rows for every resource and local date
+(today through 13 days ago). Reproduce in mongosh in the server's time zone:
 
 ```js
 const sales = db.getCollection('users.money')
@@ -62,194 +53,145 @@ printjson(sales.aggregate([
 ]).toArray())
 ```
 
-The 12-hour timer, early morning and error cases were exercised with simulated
-time/storage in npm test. No multi-backend deployment, live Steam login or
-repair of historical duplicates was tested.
+Early mornings, 12 h timer and error cases simulated; no duplicate-data repair,
+multi-backend deployment or Steam login tested.
 
-## Reproduction before startup coordination
+### Runner cache before startup gate
 
-With @screeps/driver 5.3.0, submitted
-`JSON.stringify(Game.market.getHistory("KHO2"))` through the real
-`users.console` queue for MichaelBot and read the Redis console response.
-This exercises the game runtime without a Steam login. Queries were sent
-after the backend completion log and database checks.
+Sent `JSON.stringify(Game.market.getHistory("KHO2"))` through the real
+`users.console` queue (MichaelBot) after seeding; read Redis console response
+without Steam login.
 
-| Launch on initialized test world | Database stats rows | Console result |
+| Startup | Stats rows | Game result |
 | --- | ---: | --- |
-| First simultaneous launch | 1176 | {} |
-| Restart with the same database | 1176 | 14 distinct dates, 10 sales each |
-| Separate first launch with mainLoopPaused set, then CLI resume | 1176 | {} |
-| Separate first launch with backend first and engine delayed | 1176 | 14 distinct dates, 10 sales each |
+| Simultaneous | 1176 | {} |
+| Restart, same DB | 1176 | 14 dates × 10 sales |
+| Fresh, mainLoopPaused then CLI resume | 1176 | {} |
+| Fresh, backend first, engine delayed | 1176 | 14 dates × 10 sales |
 
-The staged test used a launcher executable wrapper to wait for the backend
-completion log before executing main, runner and processors. The wrapper was
-part of the local test fixture. The earlier revision did not coordinate startup.
-The unmodified combined launcher can still require a second start. The
-three-hour cache lifetime was verified in driver/lib/runtime/data.js, not
-by waiting three hours.
+The staged fixture used a launcher wrapper to wait for the seed log before
+starting main, runner and processors. The original simultaneous launch could
+require a second start. The 3 h cache duration was verified in
+driver/lib/runtime/data.js, not by waiting 3 h.
 
-## Results with startup coordination (0.2.0 branch)
+### Startup gate (0.2.0 branch)
 
-Used the simultaneous official launcher on separately initialized worlds
-with the same fixture, six processors, one runner, MongoDB and Redis. No
-staging wrapper, simulation pause or driver patch. Submitted the same KHO2
-console expression as above. Each game response contained 14 distinct
-dates with 10 transactions each.
+Simultaneous official launcher, separate initialized worlds, same fixture.
+No wrapper, pause or driver patch. Game console: 14 dates × 10 sales each.
 
-| Server zone and local check time | Startup | New sales | First and last KHO2 dates |
+| Server zone/local time | Run | Inserts | KHO2 dates |
 | --- | --- | ---: | --- |
-| Berlin, Jan 1 at 17:16 | First | 11760 | Dec 19 – Jan 1 |
-| Berlin, Jan 1 at 17:16 | Restart | 0 | Dec 19 – Jan 1 |
-| Honolulu, Jan 1 at 06:15 | First | 11760 | Dec 18 – Dec 31 |
-| Singapore, Jan 2 at 00:16 | First | 11760 | Dec 19 – Jan 1 |
+| Berlin Jan 1 17:16 | First | 11760 | Dec 19–Jan 1 |
+| Berlin Jan 1 17:16 | Restart | 0 | Dec 19–Jan 1 |
+| Honolulu Jan 1 06:15 | First | 11760 | Dec 18–Dec 31 |
+| Singapore Jan 2 00:16 | First | 11760 | Dec 19–Jan 1 |
 
-All four checks found 1176 unique statistics rows for 84 resources, 11760
-tagged sales, 10 per resource/day and no future timestamps. Both early-start
-checks also compared the local and UTC year, month and day of every sale.
-Singapore was already on January 2 while UTC was still January 1.
-No startup timeout or main loop reset was logged.
+All: 1176 unique stats rows, 84 resources, 11760 tagged sales, 10 per
+resource/day, zero future timestamps. Both early starts checked local and
+UTC calendar dates for every sale (Singapore was Jan 2 locally, Jan 1 UTC).
+No startup timeout or main loop reset.
 
-Ran the standalone tests in UTC, Europe/Berlin, America/New_York,
-Pacific/Kiritimati, Pacific/Honolulu and Australia/Adelaide. These include
-simulated clock changes, stale acknowledgements and a timeout. Long-running
-cache expiry, multi-backend installations and other drivers remain untested.
+## RC regression tests
 
-## RC regression checks
+Baseline 2aecdfd: 100000 unmarked sales across 84 resources/14 dates;
+one resource/day had ten 1-unit sales. For deterministic overlap, delay
+the backend 3.3.3 stats read by 6 s after the initial delete.
 
-Reproduced against branch commit 2aecdfd before modifying the mod. On an
-initialized test world, loaded 100000 unmarked market sales across 84
-resources and 14 dates. One resource/date had ten sales of one unit each.
-To reproduce an overlap deterministically, the test fixture held the first
-backend statistics read for six seconds after the initial delete. The
-calculation itself used @screeps/backend 3.3.3. Checked after both passes.
-
-| Build and run | Stats rows | Unique pairs | Duplicates | Smallest volume |
+| Build/run | Stats | Unique pairs | Duplicates | Min volume |
 | --- | ---: | ---: | ---: | ---: |
 | Before, normal | 1176 | 1176 | 0 | 10 |
 | Before, delayed restart | 2352 | 1176 | 1176 | 10 |
 | RC, normal | 1176 | 1176 | 0 | 10010 |
 | RC, delayed restart | 1176 | 1176 | 0 | 10010 |
 
-The normal run alone did not reproduce duplicates. All 100000 unmarked rows
-remained. The RC added ten marked sales on the first run and zero on restart.
-With only the four unprefixed numeric variables set to 1, 2, 3 and 4, the old
-settings reader returned those values. The new reader returned 14, 10, 1000
-and 1000. Standalone tests cover all three regressions.
+All 100000 unmarked sales retained. RC added 10 marked sales, then 0 on restart.
+Unprefixed variables DAYS, MIN_DEALS_PER_DAY, AMOUNT_PER_DEAL, PRICE_SCALE
+set to 1, 2, 3, 4 read those values before; RC used 14, 10, 1000, 1000.
+Standalone tests cover all three regressions.
 
-Validated the publishing workflow with actionlint and nine local channel
-selection cases. npm publish was exercised only in dry-run mode. Live
-GitHub Actions credentials and npm publication were not tested.
+### RC.2 retention
 
-## RC.2 optional cleanup
+Same 4.3.4 fixture (six processors, 14 seed days); fixtures: marked sale
+1 ms before 30-day cutoff, marked sale at midnight, other mod's sale,
+marked buy, unmarked sale.
 
-Four launches on one local Screeps 4.3.4 world with screepsmod-mongo,
-Redis, six processors and a 14-day seed window. Five extra fixtures covered a
-tagged sale one millisecond before the 30-day cutoff, a tagged sale exactly
-at midnight, another mod's sale, a tagged buy and a sale without our marker.
-
-| Retention | Inserted | Deleted | Fixture rows remaining |
+| Retention | Inserted | Deleted | Fixture rows left |
 | --- | ---: | ---: | ---: |
 | Unset | 11760 | 0 | 5 |
 | 0 | 0 | 0 | 5 |
 | 30 | 0 | 1 | 4 |
 | 30 again | 0 | 0 | 4 |
 
-Only the expired sale with our marker disappeared. The test adapter emitted
-a deprecation notice for its MongoDB collection.count implementation.
-Standalone tests also cover invalid retention, a failed count, equal seed
-and retention windows, and the morning cutoff across a DST transition.
+Only the expired own marked sale was deleted. MongoDB adapter warned that
+collection.count is deprecated. Tests also cover invalid retention, failed
+count, equal seed/retention windows and morning cutoff across DST.
 
-## 0.2.0 final preparation
-
-### RC.2 external test (reported by the maintainer)
+### RC.2 maintainer's live test
 
 Screeps 4.3.4, Node 24, MongoDB 4.4, Redis, screepsmod-auth, -mongo,
--admin-utils, -dynamicmarket, -history and additional custom mods. RC.2
-was loaded as a local copy of the published index.js.
+-admin-utils, -dynamicmarket, -history and custom mods. RC.2 loaded from
+the npm package as a local index.js.
 
-- With empty statistics, 1176 rows (84 resources × 14 dates) were visible
-  on the first tick. The startup gate held main and runner for about 24 s.
-- Only the backend wrote seed sales (11486 inserts); restarting added and
-  deleted nothing.
-- Retention of 30 days removed only the expired own marked sale, keeping
-  the boundary day, unmarked and differently marked sales, and buys.
-- All six environment settings were checked in simulation, only retention
-  live. Invalid settings produced errors without writes.
-- A fresh world without orders did not crash.
+| Check | Result |
+| --- | --- |
+| First tick, empty stats | 1176 rows (84 × 14); gate ~24 s |
+| Backend-only writes | 11486 inserts; restart 0 inserts/deletes |
+| Retention=30 | Only expired own sale removed; boundary, foreign, unmarked and buys retained |
+| Six env settings | Simulated; only retention live |
+| Invalid settings | Error, no writes |
+| Fresh world, no orders | No crash |
 
-### Final regression suite
+## RC.3 regression suite
 
-On Node 24.24.0, the standalone tests and ESLint pass. The tests use fake
-timers and storage adapters for these new features:
+Node 24.24.0: npm ci, npm test and lint passed. Simulated tests:
 
-- Empty and whitespace-only settings use defaults, and padded numbers,
-  exponent notation, fractions, negatives and hexadecimal notation fail
-  validation. Both caps (14 days and 1000 deals) emit a warning.
-- Startup polls 15 times at 2 s intervals with no usable orders; it
-  acknowledges the gate at 30 s, does not scan sales or rebuild statistics
-  if retention is disabled, and warns once. Orders becoming eligible at
-  6 s release the gate after the initial rebuild.
-- Subsequent 5-minute checks detect newly eligible resources and ignore
-  blacklisted or empty orders. An unchanged scan does not read sales or
-  rebuild stats. Regular runs must still occur at 12 h and at the next
-  daily opening; no-op passes leave statistics alone.
-- The initial pass with orders rebuilds statistics even if the existing
-  sales already meet the targets. Late resource discovery with sufficient
-  sales does not rebuild unnecessarily.
+- Blank defaults; reject padded numbers, fractions, negatives, exponents
+  and hex. Cap 14 days/1000 deals and warn.
+- No orders: 15 polls at 2 s, acknowledgement at 30 s, one warning,
+  no sales scan or stats rebuild with retention off. Orders at 6 s:
+  release after rebuild.
+- 5 min discovery ignores blacklisted/empty orders and detects new resources.
+  Unchanged check skips sales/stats; 12 h and daily opening remain scheduled.
+- Initial pass with orders rebuilds even with sufficient sales; later
+  unchanged passes (including late resources with sufficient sales) do not.
+- Calendar/DST, stale replies and timeout: UTC, Europe/Berlin,
+  America/New_York, Pacific/Kiritimati, Pacific/Honolulu, Australia/Adelaide.
 
-The complete test suite passes in UTC, Europe/Berlin, America/New_York,
-Pacific/Kiritimati, Pacific/Honolulu and Australia/Adelaide. These are
-simulated calendar and timing checks, not a 12-hour live server test.
+## screeps-launcher upgrades
 
-### screeps-launcher upgrade
+Launcher v1.17.0 Linux amd64 (SHA-256 verified), Yarn 1.22.22.
+Stubbed engine/dependencies; tests cover resolution and mods.json, not game startup.
+Each starts with the seeder wildcard locked to 0.1.0, sets extraPackages to
+the target version, and removes conflicting pinnedPackages.
 
-Tested launcher v1.17.0 (official Linux amd64 release binary, verified
-SHA-256), Yarn 1.22.22, a local test registry with the published 0.1.0 and
-the local 0.2.0 tarball, and stub packages for the Screeps engine and
-ancillary dependencies. Starting from a lockfile with the seeder locked
-at 0.1.0, keeping it in mods and setting the direct dependency through
-extraPackages to 0.2.0 (without a conflicting pinnedPackages entry)
-installed 0.2.0 on apply and retained it on a second apply. Checked the
-installed manifest, yarn.lock, and mods.json. This covers actual launcher
-dependency resolution, not engine startup.
+| Registry | Target | First apply | Second apply |
+| --- | --- | --- | --- |
+| Local (published 0.1.0 + local tarball) | 0.2.0 | Pass | Pass |
+| Public npm | 0.2.0-rc.2 | Pass | Pass |
+| Public npm | 0.2.0-rc.3 | Pass | Pass |
 
-Repeated the release verification script against the real public npm
-registry, substituting 0.2.0-rc.2 for the not-yet-published stable release.
-Confirmed the old wildcard lock resolved to 0.1.0 before applying the
-configuration. Both apply calls installed or retained 0.2.0-rc.2, and the
-lockfile and mods.json checks passed. The launcher's optional nodejs.org
-version lookup timed out; the test used the preinstalled Node 24.24.0
-and completed successfully.
+Manifest, yarn.lock and mods.json checked. In the RC.2 upgrade, the optional
+nodejs.org version lookup timed out; preinstalled Node 24.24.0 worked.
+RC.3 passed in [GitHub Actions](https://github.com/TuEye/screepsmod-market-deals-seeder/actions/runs/53210538312).
+Stable npm upgrade pending. Retry the separate launcher job if registry
+validation exceeds its wait window.
 
-The publish workflow has a separate post-publish verification job for
-0.2.0-rc.3 and 0.2.0. It waits for the public npm registry to expose the new version and
-tests the upgrade with the official launcher and Yarn. It can be rerun
-independently if registry validation takes longer than the wait window.
-The public-registry tests for the new candidate and the stable release are pending until each is published.
+## Release pipeline
 
-### Remaining limitations
+- Prior workflow: actionlint and nine local npm channel cases; npm publish
+  dry-run only.
+- New workflow: preflight packs the tested artifact before any tag/release;
+  npm OIDC permissions limited to publishing. Verified actionlint, npm ci,
+  lint, unit tests, pack and tarball publish dry-run.
+- Local bare Git repo with mock GitHub CLI: RC tag, retry without duplication,
+  conflicting tag rejected, retry after simulated stable release failure.
+- [RC.3 production run](https://github.com/TuEye/screepsmod-market-deals-seeder/actions/runs/53210538312):
+  preflight, tag/release, npm publication and launcher verification all passed.
 
-No live server run of the final 0.2.0 changes, 12-hour run, daily rollover,
-alternate market mod (including screepsmod-market), other mod combinations,
-multi-backend deployment, or full production npm upgrade has been verified.
-The RC.2 results above are the maintainer's reported results, not a new
-live test. Late orders are handled even on already running servers, but
-an already loaded runner cache can retain old history for up to three hours.
-The native backend statistics rebuild is not atomic for readers.
+## Open checks
 
-## Release workflow preflight
-
-The manual Actions workflow separates preflight, GitHub release creation,
-and npm publication. Preflight packs the tested package into a retained
-artifact. Release creation is blocked until preflight succeeds. npm
-publication is blocked until the GitHub release job succeeds (or the
-legacy/manual-tag path already has a tag). Only the publish job receives
-npm OIDC permissions.
-
-Validated the workflow with actionlint, a clean npm ci, lint, unit tests,
-npm pack and npm publish --dry-run of the resulting tarball. Exercised
-the tag/release helper using a temporary local bare Git repository and a
-mock GitHub CLI: an RC tag, retry without duplicate creation, rejection of
-a tag pointing to a different commit, and retry after a simulated stable
-release-creation failure. No GitHub release or npm publication was
-performed during these tests; the live workflow still needs a first run.
+Final-version game startup, 12 h live run, live rollover, full production npm
+upgrade, alternate drivers/market mods (including screepsmod-market), other
+mod combinations and multi-backend deployments remain unverified. Long-running
+cache expiry was not tested. Late history may remain absent from runner caches
+for up to 3 h; native stats rebuilds are not atomic for readers.
