@@ -4,22 +4,34 @@ on:
   release:
     types: [published]
   workflow_dispatch:
+    inputs:
+      publish_release:
+        description: Create the release and publish to npm after successful tests
+        type: boolean
+        default: false
+      release_notes:
+        description: Optional release notes (otherwise use versioned or generated notes)
+        type: string
+        required: false
 
 permissions:
   contents: read
-  id-token: write
+
+concurrency:
+  group: npm-publish-${{ github.repository }}
+  cancel-in-progress: false
 
 jobs:
-  publish:
+  preflight:
     outputs:
       version: ${{ steps.channel.outputs.version }}
+      channel: ${{ steps.channel.outputs.tag }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
       - uses: actions/setup-node@v6
         with:
           node-version: 24
-          registry-url: https://registry.npmjs.org
           package-manager-cache: false
       - name: Validate release and select npm channel
         id: channel
@@ -48,7 +60,69 @@ jobs:
       - run: npm run build --if-present
       - run: npm run lint
       - run: npm test
-      - run: npm publish --tag "${{ steps.channel.outputs.tag }}"
+      - name: Pack the tested package
+        run: |
+          mkdir -p "$RUNNER_TEMP/npm-package"
+          npm pack --pack-destination "$RUNNER_TEMP/npm-package"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: npm-package
+          path: ${{ runner.temp }}/npm-package/*.tgz
+          if-no-files-found: error
+          retention-days: 14
+          overwrite: true
+
+  create-release:
+    needs: preflight
+    if: github.event_name == 'workflow_dispatch' && github.ref_type == 'branch' && inputs.publish_release
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v6
+      - name: Create tag and release for the tested commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.preflight.outputs.version }}
+          CHANNEL: ${{ needs.preflight.outputs.channel }}
+          RELEASE_NOTES: ${{ inputs.release_notes }}
+        run: bash .github/scripts/create-release.sh
+
+  publish:
+    needs: [preflight, create-release]
+    if: >-
+      ${{ !cancelled() && needs.preflight.result == 'success' &&
+      (needs.create-release.result == 'success' ||
+      (needs.create-release.result == 'skipped' &&
+      (github.event_name == 'release' ||
+      (github.event_name == 'workflow_dispatch' && github.ref_type == 'tag' && inputs.publish_release)))) }}
+    outputs:
+      version: ${{ needs.preflight.outputs.version }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          registry-url: https://registry.npmjs.org
+          package-manager-cache: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: npm-package
+          path: ${{ runner.temp }}/npm-package
+      - name: Publish the tested tarball
+        env:
+          CHANNEL: ${{ needs.preflight.outputs.channel }}
+        run: |
+          shopt -s nullglob
+          packages=("$RUNNER_TEMP/npm-package/"*.tgz)
+          if [[ ${#packages[@]} != 1 ]]; then
+            echo "::error::Expected exactly one tested npm package"
+            exit 1
+          fi
+          npm publish "${packages[0]}" --tag "$CHANNEL"
 
   verify-launcher:
     needs: publish
