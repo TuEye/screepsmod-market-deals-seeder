@@ -202,12 +202,38 @@ Keep retention disabled if you want to preserve existing raw sales.
 Install the published candidate with `npm install screepsmod-market-deals-seeder@rc`.
 The default install follows `latest`.
 
-For maintainers, use version `X.Y.Z-rc.N` and mark the corresponding GitHub
-release as a pre-release. For stable releases use `X.Y.Z` and clear that flag.
-The tag must match the package version, optionally with a leading `v`.
-The publish workflow checks the tag and flag and rejects other suffixes.
-Manual workflow runs publish according to the checked-out package version,
-validating the Git tag if triggered on a tag.
+For maintainers, set the package version and matching lockfile to
+`X.Y.Z-rc.N` for a release candidate or `X.Y.Z` for a stable release.
+Use **Actions → publish → Run workflow**, select the release branch,
+and enable `publish_release`. With that option disabled, the workflow
+only tests and packs the package without creating a tag or publishing.
+You can supply release notes, or add a version-specific file at
+`.github/release-notes/vX.Y.Z.md`.
+
+The automated branch release runs these jobs in order:
+
+1. Validate the package version, run a clean install, build, lint and tests,
+   then pack the npm tarball.
+2. Create the matching Git tag and GitHub release on the exact tested
+   commit (pre-release for RCs).
+3. Publish the tested tarball to npm using `rc` for candidates or `latest`
+   for stable versions.
+
+If preflight fails, no tag or release is created. If npm publishing fails
+after the GitHub release has been created, rerun the failed publish job;
+there is no need to delete the release or tag. The packed artifact is
+retained for 14 days. The separate post-publish launcher verification for
+0.2.0 and RC.3 can also be rerun independently. An existing tag pointing
+to a different commit is never moved by the automated workflow.
+
+The previous manual GitHub release form remains supported for compatibility,
+but it creates the tag before preflight runs. Prefer the Actions workflow
+for new releases. If the branch workflow exists but the web interface does
+not show its inputs, use the GitHub CLI with that branch, for example:
+
+```sh
+gh workflow run publish.yml --ref fix/backend-market-history -f publish_release=true
+```
 
 ## Development
 
