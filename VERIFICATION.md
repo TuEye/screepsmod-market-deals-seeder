@@ -61,3 +61,25 @@ printjson(sales.aggregate([
 The 12-hour timer, early morning and error cases were exercised with simulated
 time/storage in npm test. No multi-backend deployment, live Steam login or
 repair of historical duplicates was tested.
+
+## Runner cache follow-up
+
+With @screeps/driver 5.3.0, submitted
+`JSON.stringify(Game.market.getHistory("KHO2"))` through the real
+`users.console` queue for MichaelBot and read the Redis console response.
+This exercises the game runtime without a Steam login. Queries were sent
+after the backend completion log and database checks.
+
+| Launch on initialized test world | Database stats rows | Console result |
+| --- | ---: | --- |
+| First simultaneous launch | 1176 | {} |
+| Restart with the same database | 1176 | 14 distinct dates, 10 sales each |
+| Separate first launch with mainLoopPaused set, then CLI resume | 1176 | {} |
+| Separate first launch with backend first and engine delayed | 1176 | 14 distinct dates, 10 sales each |
+
+The staged test used a launcher executable wrapper to wait for the backend
+completion log before executing main, runner and processors. The wrapper was
+part of the local test fixture. The mod itself does not change launch order.
+The unmodified combined launcher can still require a second start. The
+three-hour cache lifetime was verified in driver/lib/runtime/data.js, not
+by waiting three hours.
