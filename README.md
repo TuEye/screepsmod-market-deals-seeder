@@ -64,9 +64,8 @@ lock between independent backend instances.
   shared date. This keeps the opening stable across ordinary DST changes
   (Berlin 10:00 CET / 11:00 CEST). Never go past the start of the run.
   For extreme offsets the intersection can be narrower.
-- Remove only sales tagged `__seededBy: "market-deals-seed"` before midnight on
-  the oldest retained day. Existing excess or future rows inside the retention
-  window are not rewritten. New rows use the same marker and user `system`.
+- Keep existing sales by default. Synthetic sales use the marker
+  `__seededBy: "market-deals-seed"` and user `system`.
 - After a successful pass, invoke the backend's `calcMarketStats` cron function.
   Scheduled and on-demand rebuilds use the same serial queue inside a single
   backend so the delete and insert phases cannot overlap.
@@ -76,7 +75,8 @@ lock between independent backend instances.
 
 | Variable | Default | Meaning |
 | --- | ---: | --- |
-| MARKET_SEED_DAYS | 14 | Number of eligible calendar days |
+| MARKET_SEED_DAYS | 14 | Number of eligible calendar days to fill |
+| MARKET_SEED_RETENTION_DAYS | 0 | Days of synthetic sales to keep. Zero disables cleanup |
 | MARKET_SEED_MIN_DEALS_PER_DAY | 10 | Minimum sales per resource and day |
 | MARKET_SEED_AMOUNT_PER_DEAL | 1000 | Units per synthetic sale |
 | MARKET_SEED_PRICE_SCALE | 1000 | Order price units per credit (1 for full credits) |
@@ -88,9 +88,29 @@ seeder and backend group by backend-local date. Keep the server time zone
 consistent across restarts. New seeds use matching local and UTC dates.
 Existing timestamps and real sales are left intact.
 
-Numeric values must be positive safe integers. Only variables prefixed with
+Other numeric settings require positive safe integers. Only variables prefixed with
 `MARKET_SEED_` are read. Rename any unprefixed settings from earlier test
 builds and restart the backend after changes.
+
+## Optional cleanup (RC.2)
+
+Cleanup is off when `MARKET_SEED_RETENTION_DAYS` is omitted or set to `0`.
+RC.1 automatically removed older sales. To keep that behavior, set retention
+to the same value as `MARKET_SEED_DAYS`. To fill 14 days while keeping 30:
+
+```yaml
+environment:
+  MARKET_SEED_DAYS: "14"
+  MARKET_SEED_RETENTION_DAYS: "30"
+```
+
+A positive retention value must be a decimal integer at least as large as
+the seed window. Invalid settings abort the pass before any writes. Both
+windows end on the same eligible day, which is yesterday before opening.
+Only `market.sell` rows with this mod's exact marker and timestamps strictly
+before local midnight on the oldest retained day are removed. Cleanup also
+runs when there are no eligible orders. The completion log reports
+`deleted=N`. Disabling cleanup cannot restore previously removed sales.
 
 ## Release candidates
 
