@@ -1,17 +1,17 @@
 # screepsmod-market-deals-seeder
-Seeds synthetic market deals to bootstrap market history on Screeps private servers.
 
-## What it does
-This mod inserts synthetic `market.sell` deals into `users.money` using average prices from
-active `market.orders`. It helps new private servers show a market history immediately.
+Bootstrap price history on a private Screeps server by adding synthetic
+`market.sell` transactions to `users.money`. The mod has no runtime dependencies.
 
 ## Install
-```bash
+
+```sh
 npm install screepsmod-market-deals-seeder
 ```
 
-## Enable in Screeps server
-Add the mod to your server config (example `config.json`):
+Add the mod to your server's mod list after the storage adapter. For a local
+checkout you can use the path to the checkout instead of the package name.
+
 ```json
 {
   "mods": [
@@ -20,29 +20,41 @@ Add the mod to your server config (example `config.json`):
 }
 ```
 
-If you keep it locally, you can also use a relative or absolute path in `mods`.
+## Behavior
 
-## Configuration
-All settings are inside `index.js` and can be edited directly.
-The mod entry point is `module.exports = function(config)` and uses
-`config.common.storage.db`.
+Only the backend schedules a run, after `expressPostConfig` and every 12 hours
+after the last run finishes. Use one backend per database. There is no distributed
+lock between independent backend instances.
 
-Defaults:
-- `DAYS` = 14
-- `MIN_DEALS_PER_DAY` = 10
-- `AMOUNT_PER_DEAL` = 1000
-- `SEED_TAG` = `market-deals-seed`
-- `USER_ID` = `system`
-- `RUN_EVERY_MS` = 12 hours
-- `PRICE_SCALE` = 1000 (use 1 if your orders are full credits)
-- `COUNT_ALL_DEALS` = true (count real + seeded deals)
+- For each eligible resource, take the median price across active buy and sell
+  orders with a positive price and positive `remainingAmount`. Divide by the
+  price scale to convert to credits and apply up to ±5% random variation.
+- Count all sales, including real sales, by local calendar day. Fill only the
+  shortfall. A failed or invalid sales query aborts the run before any writes.
+- Spread seeds from 10:00 to 18:00 server time, capped at the run's start.
+  Before 10:00, use midnight through the run's start. The next run counts
+  these earlier entries too.
+- Remove only sales tagged `__seededBy: "market-deals-seed"` before midnight on
+  the oldest retained day. Existing excess or future rows inside the retention
+  window are not rewritten. New rows use the same marker and user `system`.
+- After a successful pass, invoke the backend's `calcMarketStats` cron function.
+  Its own lookback (14 days in @screeps/backend 3.3.3) is independent of DAYS.
 
-Environment:
-- `MARKET_SEED_BLACKLIST` = comma separated list of resources to exclude
+## Environment
 
-## Notes
-- The mod waits for `market.orders` and `users.money` to exist before seeding.
-- It runs once at startup and then periodically.
+| Variable | Default | Meaning |
+| --- | ---: | --- |
+| MARKET_SEED_DAYS | 14 | Local calendar days including today |
+| MARKET_SEED_MIN_DEALS_PER_DAY | 10 | Minimum sales per resource and day |
+| MARKET_SEED_AMOUNT_PER_DEAL | 1000 | Units per synthetic sale |
+| MARKET_SEED_PRICE_SCALE | 1000 | Order price units per credit (1 for full credits) |
+| MARKET_SEED_BLACKLIST | empty | Comma-separated resources to skip |
 
-## Publishing to GitHub Packages
-Publish to npmjs with `npm publish`.
+Numeric values must be positive safe integers. The shorter names `DAYS`,
+`MIN_DEALS_PER_DAY`, `AMOUNT_PER_DEAL` and `PRICE_SCALE` also work.
+Prefixed names take precedence. Restart the backend after changes.
+
+## Development
+
+Run `npm test` for the standalone regression suite and `npm run lint` after
+installing development dependencies.
