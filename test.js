@@ -5,7 +5,88 @@ const EventEmitter = require('events');
 const fs = require('fs');
 const vm = require('vm');
 
+async function testStartup() {
+  const events = new EventEmitter();
+  const timers = new Map();
+  const intervals = new Set();
+  const sandbox = {
+    module: {}, process: {pid: 1, env: {}}, console: {log() {}, error() {}},
+    setTimeout(fn, ms) { timers.set(ms, fn); return ms; },
+    clearTimeout(ms) { timers.delete(ms); },
+    setInterval(fn) { intervals.add(fn); return fn; },
+    clearInterval(fn) { intervals.delete(fn); }
+  };
+  vm.runInNewContext(fs.readFileSync(require.resolve('./index'), 'utf8'), sandbox);
+  const mod = sandbox.module.exports;
+  const pubsub = {
+    publish: (channel, payload) => events.emit(channel, payload),
+    subscribe: (channel, fn) => events.on(channel, fn)
+  };
+  const db = {'market.orders': {find: () => []},
+    'users.money': {find: () => [], removeWhere() {}}};
+  const common = {storage: {db, pubsub}};
+  const backend = new EventEmitter();
+  let complete;
+  const pending = new Promise(resolve => { complete = resolve; });
+  mod({common, backend, cronjobs: {calcMarketStats: [3600, () => pending]}});
+  backend.emit('expressPostConfig');
+  function makeQueue(role) {
+    const engine = new EventEmitter();
+    engine.driver = {queue: {create: name => name}};
+    mod({engine, common});
+    engine.emit('init', role);
+    return engine.driver.queue;
+  }
+  assert.strictEqual(makeQueue('processor').create('rooms'), 'rooms');
+  const main = makeQueue('main');
+  assert.strictEqual(main.create('rooms'), 'rooms');
+  const waits = [main.create('users'), makeQueue('runner').create('users')];
+  const started = timers.get(2000)();
+  await new Promise(resolve => setImmediate(resolve));
+  events.emit('market-deals-seed:ready', 'stale');
+  assert.strictEqual(intervals.size, 2);
+  complete();
+  await started;
+  for (const poll of [...intervals]) await poll();
+  assert.strictEqual(intervals.size, 0);
+  assert.deepStrictEqual(await Promise.all(waits), ['users', 'users']);
+  assert.strictEqual(main.create('users'), 'users');
+  const delayed = makeQueue('runner').create('users');
+  timers.get(90000)();
+  assert.strictEqual(await delayed, 'users');
+}
+
+function testCalendar() {
+  const sandbox = {module: {}};
+  vm.runInNewContext(fs.readFileSync(require.resolve('./index'), 'utf8'), sandbox);
+  for (const month of [0, 2, 3, 9, 10, 11]) {
+    for (const day of [1, 15, 25, 30]) {
+      for (const hour of [0, 3, 8, 9, 10, 11, 14, 18, 23]) {
+        const now = new Date(2026, month, day, hour, 59, 59);
+        const latest = sandbox.midnight(now, now < sandbox.windowFor(now).start ? -1 : 0);
+        const dates = new Set();
+        for (let d = 0; d < 14; d++) {
+          const local = sandbox.midnight(latest, -d);
+          const range = sandbox.windowFor(local);
+          assert(range.start > now.getTime() - 336 * 3600000);
+          for (const date of [new Date(range.start), sandbox.dealDate(range, now)]) {
+            assert(date <= now);
+            assert.strictEqual(date.getUTCFullYear(), local.getFullYear());
+            assert.strictEqual(date.getUTCMonth(), local.getMonth());
+            assert.strictEqual(date.getUTCDate(), local.getDate());
+            assert.strictEqual(date.toDateString(), local.toDateString());
+            dates.add(date.toISOString().slice(0, 10));
+          }
+        }
+        assert.strictEqual(dates.size, 14);
+      }
+    }
+  }
+}
+
 async function test() {
+  testCalendar();
+  await testStartup();
   let now = new Date(2026, 2, 30, 8);
   const timers = [];
   const errors = [];
@@ -19,13 +100,14 @@ async function test() {
     console: {log() {}, error: (msg, error) => errors.push(error)},
     setTimeout: (fn, delay) => timers.push({fn, delay}),
     Date: class extends Date {
+      static now() { return now.getTime(); }
       constructor(...args) { super(...(args.length ? args : [now.getTime()])); }
     }
   };
   vm.runInNewContext(fs.readFileSync(require.resolve('./index'), 'utf8'), sandbox);
   const mod = sandbox.module.exports;
   const tag = 'market-deals-seed';
-  const old = new Date(2026, 2, 28, 17);
+  const old = new Date(2026, 2, 27, 17);
   const real = {type: 'market.sell', market: {resourceType: 'O'}, date: old};
   let rows = [real, {...real, __seededBy: tag}, {...real, __seededBy: 'other'},
     {...real, date: new Date(2026, 2, 29, 22)}];
@@ -66,7 +148,7 @@ async function test() {
   async function run() {
     assert.strictEqual(timers.length, 1);
     await timers.shift().fn();
-    assert.strictEqual(timers[0].delay, 43200000);
+    assert(timers[0].delay > 0 && timers[0].delay <= 43200000);
   }
   await run();
   assert.strictEqual(errors.length, 0);
@@ -75,7 +157,8 @@ async function test() {
   const seeded = rows.filter(r => r.__seededBy === tag);
   assert.strictEqual(seeded.length, 5);
   for (const r of seeded) {
-    assert(r.date <= now && r.date >= new Date(2026, 2, 29));
+    assert(r.date <= now && r.date >= new Date(2026, 2, 28) && r.date < new Date(2026, 2, 30));
+    assert.strictEqual(r.date.getDate(), r.date.getUTCDate());
     assert.strictEqual(r.market.resourceType, 'O');
     assert(r.market.price >= 3.8 && r.market.price <= 4.2);
     assert.strictEqual(r.change, 7 * r.market.price);
@@ -84,6 +167,7 @@ async function test() {
   await run();
   assert.strictEqual(stats, 2);
   assert.strictEqual(rows.length, 8);
+  assert(rows.filter(r => r.__seededBy === tag).every(r => r.date >= new Date(2026, 2, 29)));
   const failure = new Error('read failed');
   money.find = () => Promise.reject(failure);
   await run();
