@@ -20,6 +20,26 @@ checkout you can use the path to the checkout instead of the package name.
 }
 ```
 
+## First installation and runner cache
+
+With @screeps/driver 5.3.0 each runner caches market history for three hours.
+When all processes start together, a runner can cache an empty or partial
+history before seeding finishes. The backend log line
+`[market-deals-seed] Done.` does not invalidate that cache.
+
+For a normal combined launch, wait for that line and **restart all runners**
+after the first installation. If your launcher manages them together, restart
+the server a second time with the same database. For an orchestrated launch
+on an initialized world, start the backend with storage available, wait for
+seeding and statistics to finish, then start the engine workers. Pausing an
+already initialized world alone may leave work queued for runners.
+
+Check `Game.market.getHistory("KHO2")` in the **game console**. With the
+defaults and an eligible KHO2 order on a clean world, expect 14 daily rows.
+A console result of `{}` can indicate a stale cache. Also check for a missing
+order, a blacklist entry or backend errors. This mod does not patch the driver
+or control process startup.
+
 ## Behavior
 
 Only the backend schedules a run, after `expressPostConfig` and every 12 hours
@@ -44,11 +64,17 @@ lock between independent backend instances.
 
 | Variable | Default | Meaning |
 | --- | ---: | --- |
-| MARKET_SEED_DAYS | 14 | Local calendar days including today |
+| MARKET_SEED_DAYS | 14 | Local calendar days including today (recommended maximum 14) |
 | MARKET_SEED_MIN_DEALS_PER_DAY | 10 | Minimum sales per resource and day |
 | MARKET_SEED_AMOUNT_PER_DEAL | 1000 | Units per synthetic sale |
 | MARKET_SEED_PRICE_SCALE | 1000 | Order price units per credit (1 for full credits) |
 | MARKET_SEED_BLACKLIST | empty | Comma-separated resources to skip |
+
+The backend reads a rolling 336 hours (14 × 24 hours). Values above 14 are
+allowed for raw retention and cannot extend that statistics window. The
+seeder and backend group by backend-local date. Keep the server time zone
+consistent across restarts. A UTC viewer can show the previous date for
+early morning local sales.
 
 Numeric values must be positive safe integers. The shorter names `DAYS`,
 `MIN_DEALS_PER_DAY`, `AMOUNT_PER_DEAL` and `PRICE_SCALE` also work.
