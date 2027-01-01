@@ -22,8 +22,8 @@ async function testStartup() {
     publish: (channel, payload) => events.emit(channel, payload),
     subscribe: (channel, fn) => events.on(channel, fn)
   };
-  const db = {'market.orders': {find: () => []},
-    'users.money': {find: () => [], removeWhere() {}}};
+  const db = {'market.orders': {find: () => [{resourceType: 'O', price: 1, remainingAmount: 1}]},
+    'users.money': {find: () => [], insert(row) { return row; }}};
   const common = {storage: {db, pubsub}};
   const backend = new EventEmitter();
   let complete;
@@ -166,16 +166,20 @@ async function testRetention() {
     removeWhere(query) { deletes++; rows = rows.filter(row => !matches(query)(row)); }
   };
   const db = {'market.orders': {find: () => []}, 'users.money': money};
-  const backend = new EventEmitter();
-  sandbox.module.exports({backend, common: {storage: {db}}, cronjobs: {calcMarketStats: [3600, () => {}]}});
-  backend.emit('expressPostConfig');
-  const run = () => timers.shift()();
+  const config = {common: {storage: {db}}, cronjobs: {calcMarketStats: [3600, () => {}]}};
+  async function run() {
+    try {
+      await sandbox.seed(config, sandbox.settings(), new Map(), false);
+    } catch (error) {
+      errors.push(error);
+    }
+  }
   await run();
   env.MARKET_SEED_RETENTION_DAYS = '0';
   await run();
   assert.strictEqual(errors.length, 0);
   assert.strictEqual(logs.length, 2);
-  for (const bad of ['13', '-1', '1.5', 'abc', '', '9999999999999999999', '1000000000']) {
+  for (const bad of ['13', '-1', '1.5', 'abc', '9999999999999999999', '1000000000']) {
     env.MARKET_SEED_RETENTION_DAYS = bad;
     const previous = errors.length;
     await run();
@@ -196,7 +200,138 @@ async function testRetention() {
   assert.strictEqual(logs.length, 4);
 }
 
+async function testDiscovery() {
+  let clock = new Date(2026, 0, 4, 16).getTime();
+  const timers = [];
+  const warnings = [];
+  const logs = [];
+  const errors = [];
+  const env = {MARKET_SEED_BLACKLIST: 'X', MARKET_SEED_DAYS: '1', MARKET_SEED_MIN_DEALS_PER_DAY: '1'};
+  const sandbox = {
+    module: {}, process: {env},
+    console: {log: m => logs.push(m), warn: m => warnings.push(m), error: (m, e) => errors.push(e)},
+    Date: class extends Date {
+      static now() { return clock; }
+      constructor(...args) { super(...(args.length ? args : [clock])); }
+    },
+    setTimeout: (fn, delay) => timers.push({fn, delay})
+  };
+  vm.runInNewContext(fs.readFileSync(require.resolve('./index'), 'utf8'), sandbox);
+  const order = {resourceType: 'O', price: 2000, remainingAmount: 1};
+  const orders = [{...order, resourceType: 'X'}, {...order, remainingAmount: 0}];
+  let reads = 0, stats = 0, checks = 0;
+  let rows = [];
+  const money = {
+    find() { reads++; return rows; },
+    insert(row) { rows.push(row); return row; }
+  };
+  const db = {'market.orders': {find() { checks++; return orders; }}, 'users.money': money};
+  const bus = new EventEmitter();
+  const replies = [];
+  const pubsub = {subscribe: (channel, fn) => bus.on(channel, fn),
+    publish: (channel, payload) => bus.emit(channel, payload)};
+  bus.on('market-deals-seed:ready', id => replies.push(id));
+  function boot() {
+    timers.length = 0;
+    bus.removeAllListeners('market-deals-seed:waiting');
+    const backend = new EventEmitter();
+    sandbox.module.exports({backend, common: {storage: {db, pubsub}}, cronjobs: {calcMarketStats: [3600, () => stats++]}});
+    backend.emit('expressPostConfig');
+  }
+  async function tick(delay) {
+    assert.strictEqual(timers.length, 1);
+    const timer = timers.shift();
+    if (delay !== undefined) assert.strictEqual(timer.delay, delay);
+    clock += timer.delay;
+    await timer.fn();
+    assert.deepStrictEqual(errors, []);
+  }
+  boot();
+  for (let i = 0; i < 14; i++) await tick(2000);
+  assert.strictEqual(reads, 0);
+  assert.strictEqual(logs.length, 0);
+  bus.emit('market-deals-seed:waiting', 'before');
+  await tick(2000);
+  bus.emit('market-deals-seed:waiting', 'after');
+  await Promise.resolve();
+  assert.deepStrictEqual(replies, ['after']);
+  assert.strictEqual(checks, 15);
+  assert.strictEqual(warnings.length, 1);
+  assert(logs.some(m => m.includes('no orders after 30 s; releasing startup gate')));
+  assert.strictEqual(stats, 0);
+  assert.strictEqual(reads, 0);
+  const initialReads = reads;
+  await tick(300000);
+  assert.strictEqual(warnings.length, 1);
+  assert.strictEqual(reads, initialReads);
+  orders.push(order);
+  await tick(300000);
+  assert.strictEqual(rows.length, 1);
+  const afterFirst = stats;
+  await tick(300000);
+  assert.strictEqual(reads, initialReads + 1);
+  assert.strictEqual(stats, afterFirst);
+  orders.push({...order, resourceType: 'K'});
+  await tick(300000);
+  assert.deepStrictEqual(rows.map(r => r.market.resourceType), ['O', 'K']);
+  assert.strictEqual(stats, afterFirst + 1);
+  const before = reads;
+  for (let i = 4; i < 144; i++) await tick(300000);
+  assert.strictEqual(reads, before + 1);
+  assert.strictEqual(stats, afterFirst + 1);
+  const rollover = sandbox.nextRollover(new Date(clock));
+  while (clock < rollover) await tick();
+  assert.strictEqual(clock, rollover);
+  assert.strictEqual(rows.length, 4);
+  assert.strictEqual(stats, afterFirst + 2);
+
+  // The initial rebuild is required even if all sales already exist.
+  orders.splice(2);
+  boot();
+  await tick(2000);
+  await tick(2000);
+  orders.push(order);
+  await tick(2000);
+  assert(logs.some(m => m.includes('history ready after 6 s')));
+  assert.strictEqual(stats, afterFirst + 3);
+  assert.strictEqual(rows.length, 4);
+  orders.push({...order, resourceType: 'K'});
+  await tick(300000);
+  assert.strictEqual(stats, afterFirst + 3);
+  await tick(300000);
+  assert.strictEqual(stats, afterFirst + 3);
+}
+
+function testSettings() {
+  const env = {};
+  const warnings = [];
+  const sandbox = {module: {}, process: {env}, console: {warn: m => warnings.push(m)}};
+  vm.runInNewContext(fs.readFileSync(require.resolve('./index'), 'utf8'), sandbox);
+  for (const [key, field, fallback] of [
+    ['DAYS', 'days', 14], ['RETENTION_DAYS', 'retention', 0],
+    ['AMOUNT_PER_DEAL', 'amount', 1000], ['PRICE_SCALE', 'scale', 1000],
+    ['MIN_DEALS_PER_DAY', 'minimum', 10]
+  ]) {
+    for (const input of ['', '  ', '\t', ' 30', '30 ', '30\n', '1e1', '0x10', '1.2', '-1']) {
+      env['MARKET_SEED_' + key] = input;
+      if (input.trim()) assert.throws(() => sandbox.settings(), /decimal integer/);
+      else assert.strictEqual(sandbox.settings()[field], fallback);
+    }
+    delete env['MARKET_SEED_' + key];
+  }
+  env.MARKET_SEED_DAYS = '100000';
+  env.MARKET_SEED_MIN_DEALS_PER_DAY = '1001';
+  env.MARKET_SEED_BLACKLIST = '   ';
+  const options = sandbox.settings();
+  assert.strictEqual(options.days, 14);
+  assert.strictEqual(options.minimum, 1000);
+  assert.strictEqual(options.blacklist.size, 0);
+  assert.strictEqual(warnings.length, 2);
+}
+
 async function test() {
+  testSettings();
+  await testDiscovery();
   await testRetention();
   await testMarketRebuilds();
   testCalendar();
@@ -287,15 +422,16 @@ async function test() {
   assert.strictEqual(rows.length, 8);
   assert(rows.filter(r => r.__seededBy === tag).every(r => r.date >= new Date(2026, 2, 29)));
   const failure = new Error('read failed');
+  now.setDate(now.getDate() + 1);
   money.find = () => Promise.reject(failure);
   await run();
   assert.strictEqual(errors[0], failure);
+  now.setDate(now.getDate() + 1);
   money.find = () => undefined;
   await run();
   assert.strictEqual(errors.length, 2);
   env.MARKET_SEED_DAYS = '0';
-  await run();
-  assert.strictEqual(errors.length, 3);
+  assert.throws(() => sandbox.settings(), /MARKET_SEED_DAYS/);
   assert.strictEqual(stats, 2);
   assert.strictEqual(rows.length, 8);
   console.log('Market seeder tests passed');
