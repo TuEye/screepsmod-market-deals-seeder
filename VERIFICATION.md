@@ -157,6 +157,15 @@ Node 24.24.0: npm ci, npm test and lint passed. Simulated tests:
 - Calendar/DST, stale replies and timeout: UTC, Europe/Berlin,
   America/New_York, Pacific/Kiritimati, Pacific/Honolulu, Australia/Adelaide.
 
+## Post-RC.3 readiness log
+
+Maintainer reported ~8 h of RC.3 runtime without errors or duplicate sales.
+Orders arriving after the 30 s gate were seeded on the next 5 min check,
+but the readiness log was missing. Regression tests now assert one log per
+backend start for orders present immediately (2 s), within the gate (6 s),
+and after it (330/630 s), including existing sales, new resources and rollover.
+No change to inserts, cleanup, gate, or scheduling.
+
 ## screeps-launcher upgrades
 
 Launcher v1.17.0 Linux amd64 (SHA-256 verified), Yarn 1.22.22.
