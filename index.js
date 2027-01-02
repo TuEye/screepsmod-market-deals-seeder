@@ -51,8 +51,8 @@ function windowFor(day) {
   const year = day.getFullYear();
   const offset = Math.max(new Date(year, 0, 1, 10).getTimezoneOffset(),
     new Date(year, 6, 1, 10).getTimezoneOffset());
-  const start = Math.max(new Date(day).setHours(10), utc, utc + (600 + offset) * 60000);
-  const end = Math.min(new Date(day).setHours(18), utc + 86400000 - 1);
+  const start = Math.max(new Date(day).setHours(10, 0, 0, 0), utc, utc + (600 + offset) * 60000);
+  const end = Math.min(new Date(day).setHours(18, 0, 0, 0), utc + 86400000 - 1);
   if (!(start <= end)) throw new Error('Invalid market day');
   return {start, end};
 }
@@ -69,13 +69,14 @@ function nextRollover(now) {
 }
 
 // Verify deletion; some adapters swallow errors or return no count.
-async function prune(money, cutoff) {
+async function prune(money, cutoff, statsState) {
   const filter = {$and: [
     {__seededBy: TAG}, {type: 'market.sell'}, {date: {$lt: cutoff}}
   ]};
   const before = await money.count(filter);
   if (!Number.isSafeInteger(before) || before < 0) throw new Error('Invalid retention count');
   if (!before) return 0;
+  statsState.dirty = true;
   await money.removeWhere(filter);
   const remaining = await money.count(filter);
   if (remaining !== 0) throw new Error('Seed cleanup incomplete or could not be verified');
@@ -95,7 +96,8 @@ function settings() {
   return {days, retention, minimum, amount, scale, blacklist};
 }
 
-async function seed(config, options, prices, startup) {
+async function seed(config, options, prices, startup, statsState) {
+  if (startup) statsState.dirty = true;
   const {days, retention, minimum, amount, scale} = options;
   const db = config.common.storage.db;
   const money = db['users.money'];
@@ -126,7 +128,7 @@ async function seed(config, options, prices, startup) {
     totals.set(key, total);
   }
 
-  const deleted = cutoff ? await prune(money, cutoff) : 0;
+  const deleted = cutoff ? await prune(money, cutoff, statsState) : 0;
   let inserted = 0;
   for (const [resourceType, median] of prices) {
     for (let d = 0; d < days; d++) {
@@ -138,15 +140,20 @@ async function seed(config, options, prices, startup) {
       const range = windowFor(day);
       for (let i = 0; i < needed; i++) {
         const price = median / scale * (0.95 + Math.random() * 0.1);
-        await money.insert({
+        statsState.dirty = true;
+        const result = await money.insert({
           user: 'system', type: 'market.sell', date: dealDate(range, now),
           change: amount * price, market: {resourceType, amount, price}, __seededBy: TAG
         });
+        if (!result || !result._id) throw new Error('Unconfirmed users.money insert');
         inserted++;
       }
     }
   }
-  if (startup || inserted || deleted) await job[1]();
+  if (statsState.dirty) {
+    await job[1]({seedResources: [...prices.keys()]});
+    statsState.dirty = false;
+  }
   console.log('[market-deals-seed] Done. resources=' + prices.size + ' inserted=' + inserted + ' deleted=' + deleted);
 }
 
@@ -201,15 +208,47 @@ function installStartupGate(config) {
   });
 }
 
-// Serialize cron and seed rebuilds because calcMarketStats clears the collection.
-function serializeStats(job) {
+async function verifyStats(stats, result, resources = []) {
+  if (!Array.isArray(result) || result.some(row => !row || !row._id)) {
+    throw new Error('Unconfirmed calcMarketStats rebuild');
+  }
+  const rows = await stats.find({});
+  if (!Array.isArray(rows) || rows.length !== result.length) {
+    throw new Error('Incomplete market.stats rebuild');
+  }
+  const ids = new Set(result.map(row => String(row._id)));
+  const pairs = new Set();
+  const present = new Set();
+  for (const row of rows) {
+    if (!row || !row._id) throw new Error('Invalid market.stats row');
+    const key = JSON.stringify([row.resourceType, row.date]);
+    if (!ids.delete(String(row._id)) || pairs.has(key)) {
+      throw new Error('Unconfirmed or duplicate market.stats row');
+    }
+    pairs.add(key);
+    present.add(row.resourceType);
+  }
+  if (ids.size || resources.some(resource => !present.has(resource))) {
+    throw new Error('Missing market.stats rows');
+  }
+}
+
+// Verify inside the serial queue, before the next rebuild can clear the collection.
+function serializeStats(job, stats, onFailure) {
   if (!job || typeof job[1] !== 'function') return;
   const calculate = job[1];
   let tail = Promise.resolve();
   job[1] = function(...args) {
-    const result = tail.then(() => calculate.apply(this, args));
+    const result = tail.then(async () => {
+      const rows = await calculate.apply(this, args);
+      await verifyStats(stats, rows, (args[0] && args[0].seedResources) || []);
+      return rows;
+    });
     // Cron ignores the promise; keep the queue alive but propagate caller errors.
-    tail = result.catch(error => console.error('[market-deals-seed] Statistics failed', error));
+    tail = result.catch(error => {
+      onFailure();
+      console.error('[market-deals-seed] Statistics failed', error);
+    });
     return result;
   };
 }
@@ -229,6 +268,7 @@ module.exports = function(config) {
   let options;
   let fullDue = 0;
   let covered = new Set();
+  const statsState = {dirty: false};
 
   // Serialize passes; discovery never postpones regular runs or rollover.
   async function run() {
@@ -248,7 +288,7 @@ module.exports = function(config) {
       }
 
       const regular = startup || now >= fullDue;
-      if (regular || [...prices.keys()].some(resource => !covered.has(resource))) {
+      if (regular || statsState.dirty || [...prices.keys()].some(resource => !covered.has(resource))) {
         // Release at the deadline without an unnecessary stats rebuild.
         if (startup && !prices.size) {
           status = 'ready';
@@ -257,7 +297,9 @@ module.exports = function(config) {
         } else {
           status = 'pending';
         }
-        if (prices.size || options.retention) await seed(config, options, prices, startup && prices.size > 0);
+        if (prices.size || options.retention || statsState.dirty) {
+          await seed(config, options, prices, startup && prices.size > 0, statsState);
+        }
         covered = new Set(prices.keys());
         if (regular) fullDue = Math.min(Date.now() + INTERVAL, nextRollover(now));
         status = 'ready';
@@ -278,7 +320,11 @@ module.exports = function(config) {
   }
 
   backend.once('expressPostConfig', () => {
-    serializeStats(config.cronjobs && config.cronjobs.calcMarketStats);
+    serializeStats(config.cronjobs && config.cronjobs.calcMarketStats,
+      config.common.storage.db['market.stats'], () => {
+        statsState.dirty = true;
+        if (status === 'ready') status = 'failed';
+      });
     const bus = config.common.storage.pubsub;
     if (bus) {
       Promise.resolve().then(() => bus.subscribe(REQUEST, id => {
