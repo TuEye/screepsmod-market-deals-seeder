@@ -166,6 +166,18 @@ backend start for orders present immediately (2 s), within the gate (6 s),
 and after it (330/630 s), including existing sales, new resources and rollover.
 No change to inserts, cleanup, gate, or scheduling.
 
+## Post-RC.3 database and rollover fixes
+
+- Reproduced silent insert/statistics failures and delayed opening
+  (UTC 00:47:31.500 → 10:47:31.500). Corrected opening to 10:00:00.000.
+- Regression tests: unconfirmed insert, partial recovery without duplicates,
+  swallowed/failed stats rebuild, absent/duplicate stats rows, retry without
+  new inserts/deletes, and failed hourly rebuild with covered resources.
+- Native calcMarketStats from @screeps/backend 3.3.3 exercised against a
+  simulated adapter: swallowed delete, insert and read errors rejected;
+  each retry restored one unique row. Not a live MongoDB failure test.
+- npm ci, npm test, lint and six-zone suite passed.
+
 ## screeps-launcher upgrades
 
 Launcher v1.17.0 Linux amd64 (SHA-256 verified), Yarn 1.22.22.
