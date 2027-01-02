@@ -5,6 +5,24 @@ const EventEmitter = require('events');
 const fs = require('fs');
 const vm = require('vm');
 
+function insertSale(rows, row) {
+  row._id = 'sale-' + rows.length;
+  rows.push(row);
+  return row;
+}
+
+function statsRows(sales) {
+  const rows = new Map();
+  for (const sale of sales) {
+    if (!sale.market) continue;
+    const resourceType = sale.market.resourceType;
+    const date = new Date(sale.date).toDateString();
+    const key = JSON.stringify([resourceType, date]);
+    rows.set(key, {_id: key, resourceType, date});
+  }
+  return [...rows.values()];
+}
+
 async function testStartup() {
   const events = new EventEmitter();
   const timers = new Map();
@@ -22,13 +40,20 @@ async function testStartup() {
     publish: (channel, payload) => events.emit(channel, payload),
     subscribe: (channel, fn) => events.on(channel, fn)
   };
+  const sales = [];
+  let history = [];
   const db = {'market.orders': {find: () => [{resourceType: 'O', price: 1, remainingAmount: 1}]},
-    'users.money': {find: () => [], insert(row) { return row; }}};
+    'users.money': {find: () => sales, insert: row => insertSale(sales, row)},
+    'market.stats': {find: () => history}};
   const common = {storage: {db, pubsub}};
   const backend = new EventEmitter();
   let complete;
   const pending = new Promise(resolve => { complete = resolve; });
-  mod({common, backend, cronjobs: {calcMarketStats: [3600, () => pending]}});
+  mod({common, backend, cronjobs: {calcMarketStats: [3600, async () => {
+    await pending;
+    history = statsRows(sales);
+    return history;
+  }]}});
   backend.emit('expressPostConfig');
   function makeQueue(role) {
     const engine = new EventEmitter();
@@ -59,6 +84,10 @@ async function testStartup() {
 function testCalendar() {
   const sandbox = {module: {}};
   vm.runInNewContext(fs.readFileSync(require.resolve('./index'), 'utf8'), sandbox);
+  const beforeOpening = new Date(2026, 0, 4, 0, 47, 31, 500);
+  const opening = sandbox.windowFor(sandbox.midnight(beforeOpening, 0));
+  assert.strictEqual(sandbox.nextRollover(beforeOpening), opening.start);
+  assert.strictEqual(sandbox.windowFor(beforeOpening).end, opening.end);
   for (const month of [0, 2, 3, 9, 10, 11]) {
     for (const day of [1, 15, 25, 30]) {
       for (const hour of [0, 3, 8, 9, 10, 11, 14, 18, 23]) {
@@ -100,11 +129,12 @@ async function testMarketRebuilds() {
   for (let i = 0; i < 10; i++) {
     sales.push({type: 'market.sell', date, market: {resourceType: 'O', amount: 1}});
   }
+  const rows = [];
   const db = {
     'market.orders': {find: () => [{resourceType: 'O', price: 3000, remainingAmount: 1}]},
-    'users.money': {find: () => sales, removeWhere() {}, insert: row => sales.push(row)}
+    'users.money': {find: () => sales, removeWhere() {}, insert: row => insertSale(sales, row)},
+    'market.stats': {find: () => rows}
   };
-  const rows = [];
   let release;
   const blocked = new Promise(resolve => { release = resolve; });
   let calls = 0;
@@ -112,7 +142,8 @@ async function testMarketRebuilds() {
     calls++;
     rows.length = 0;
     if (options && options.scheduled) await blocked;
-    rows.push('O');
+    rows.push(...statsRows(sales));
+    return rows.slice();
   }];
   sandbox.module.exports({backend, common: {storage: {db}}, cronjobs: {calcMarketStats: job}});
   backend.emit('expressPostConfig');
@@ -123,7 +154,8 @@ async function testMarketRebuilds() {
   release();
   await Promise.all([scheduled, seed]);
   assert.strictEqual(calls, 2);
-  assert.deepStrictEqual(rows, ['O']);
+  assert.strictEqual(rows.length, 14);
+  assert(rows.every(row => row.resourceType === 'O'));
   const seeded = sales.filter(s => s.__seededBy === 'market-deals-seed');
   assert.strictEqual(seeded.length, 140);
   assert.strictEqual(new Set(seeded.map(s => s.date.toDateString())).size, 14);
@@ -165,11 +197,11 @@ async function testRetention() {
     count(query) { counts++; return rows.filter(matches(query)).length; },
     removeWhere(query) { deletes++; rows = rows.filter(row => !matches(query)(row)); }
   };
-  const db = {'market.orders': {find: () => []}, 'users.money': money};
-  const config = {common: {storage: {db}}, cronjobs: {calcMarketStats: [3600, () => {}]}};
+  const db = {'market.orders': {find: () => []}, 'users.money': money, 'market.stats': {find: () => []}};
+  const config = {common: {storage: {db}}, cronjobs: {calcMarketStats: [3600, () => []]}};
   async function run() {
     try {
-      await sandbox.seed(config, sandbox.settings(), new Map(), false);
+      await sandbox.seed(config, sandbox.settings(), new Map(), false, {dirty: false});
     } catch (error) {
       errors.push(error);
     }
@@ -222,11 +254,13 @@ async function testDiscovery() {
   const orders = [{...order, resourceType: 'X'}, {...order, remainingAmount: 0}];
   let reads = 0, stats = 0, checks = 0;
   let rows = [];
+  let history = [];
   const money = {
     find() { reads++; return rows; },
-    insert(row) { rows.push(row); return row; }
+    insert: row => insertSale(rows, row)
   };
-  const db = {'market.orders': {find() { checks++; return orders; }}, 'users.money': money};
+  const db = {'market.orders': {find() { checks++; return orders; }}, 'users.money': money,
+    'market.stats': {find: () => history}};
   const bus = new EventEmitter();
   const replies = [];
   const pubsub = {subscribe: (channel, fn) => bus.on(channel, fn),
@@ -236,7 +270,11 @@ async function testDiscovery() {
     timers.length = 0;
     bus.removeAllListeners('market-deals-seed:waiting');
     const backend = new EventEmitter();
-    sandbox.module.exports({backend, common: {storage: {db, pubsub}}, cronjobs: {calcMarketStats: [3600, () => stats++]}});
+    sandbox.module.exports({backend, common: {storage: {db, pubsub}}, cronjobs: {calcMarketStats: [3600, () => {
+      stats++;
+      history = statsRows(rows);
+      return history;
+    }]}});
     backend.emit('expressPostConfig');
   }
   async function tick(delay) {
@@ -330,6 +368,113 @@ async function testDiscovery() {
   assert.strictEqual(readyLogs().length, 4);
 }
 
+async function testDatabaseRecovery() {
+  let clock = new Date(2026, 0, 4, 16).getTime();
+  const timers = [];
+  const logs = [];
+  const errors = [];
+  const sales = [];
+  let history = [];
+  let inserts = 0;
+  let rebuilds = 0;
+  let mode = 'swallowed';
+  const sandbox = {
+    module: {}, process: {env: {MARKET_SEED_DAYS: '1', MARKET_SEED_MIN_DEALS_PER_DAY: '2'}},
+    Date: class extends Date {
+      static now() { return clock; }
+      constructor(...args) { super(...(args.length ? args : [clock])); }
+    },
+    console: {log: m => logs.push(m), warn() {}, error: (m, e) => errors.push(e)},
+    setTimeout: (fn, delay) => timers.push({fn, delay})
+  };
+  vm.runInNewContext(fs.readFileSync(require.resolve('./index'), 'utf8'), sandbox);
+  const bus = new EventEmitter();
+  const replies = [];
+  const pubsub = {subscribe: (channel, fn) => bus.on(channel, fn),
+    publish: (channel, payload) => bus.emit(channel, payload)};
+  bus.on('market-deals-seed:ready', id => replies.push(id));
+  const db = {
+    'market.orders': {find: () => [{resourceType: 'O', remainingAmount: 1, price: 2000}]},
+    'users.money': {find: () => sales, insert(row) {
+      if (++inserts === 2) return undefined;
+      return insertSale(sales, row);
+    }},
+    'market.stats': {find: () => history}
+  };
+  const job = [3600, () => {
+    rebuilds++;
+    history = [];
+    const result = statsRows(sales);
+    if (mode === 'swallowed') return undefined;
+    if (mode === 'partial') return [undefined];
+    if (mode === 'missing') return result;
+    if (mode === 'empty') return [];
+    if (mode === 'duplicate') {
+      history = [...result, {...result[0], _id: 'duplicate'}];
+      return history;
+    }
+    if (mode === 'rejected') throw new Error('stats unavailable');
+    history = result;
+    return result;
+  }];
+  const backend = new EventEmitter();
+  sandbox.module.exports({backend, common: {storage: {db, pubsub}}, cronjobs: {calcMarketStats: job}});
+  backend.emit('expressPostConfig');
+  async function tick(delay) {
+    assert.strictEqual(timers.length, 1);
+    const timer = timers.shift();
+    assert.strictEqual(timer.delay, delay);
+    clock += delay;
+    await timer.fn();
+  }
+  async function checkStatus(expected) {
+    const id = 'request-' + replies.length;
+    bus.emit('market-deals-seed:waiting', id);
+    await Promise.resolve();
+    assert.strictEqual(replies[replies.length - 1], id + (expected === 'failed' ? ':failed' : ''));
+  }
+  await tick(2000);
+  assert.strictEqual(sales.length, 1);
+  assert.strictEqual(inserts, 2);
+  assert.strictEqual(rebuilds, 0);
+  assert.strictEqual(logs.length, 0);
+  assert(/Unconfirmed users.money insert/.test(String(errors[0])));
+  await checkStatus('failed');
+
+  for (const failure of ['swallowed', 'partial', 'missing', 'empty', 'duplicate']) {
+    mode = failure;
+    await tick(300000);
+    assert.strictEqual(sales.length, 2);
+    assert.strictEqual(inserts, 3);
+    assert.strictEqual(logs.length, 0);
+    await checkStatus('failed');
+  }
+  assert.strictEqual(rebuilds, 5);
+  mode = 'ok';
+  await tick(300000);
+  assert.strictEqual(rebuilds, 6);
+  assert.strictEqual(history.length, 1);
+  assert.strictEqual(inserts, 3);
+  assert(logs.some(m => m.endsWith('inserted=0 deleted=0')));
+  assert.strictEqual(logs.filter(m => m.includes('history ready after')).length, 1);
+  await checkStatus('ready');
+  await tick(300000);
+  assert.strictEqual(rebuilds, 6);
+
+  // A failed hourly rebuild must also retry when all resources are covered.
+  mode = 'rejected';
+  await assert.rejects(job[1](), /stats unavailable/);
+  await checkStatus('failed');
+  mode = 'ok';
+  await tick(300000);
+  assert.strictEqual(rebuilds, 8);
+  assert.strictEqual(inserts, 3);
+  assert.strictEqual(logs.filter(m => m.includes('history ready after')).length, 1);
+  await checkStatus('ready');
+  await tick(300000);
+  assert.strictEqual(rebuilds, 8);
+}
+
 function testSettings() {
   const env = {};
   const warnings = [];
@@ -360,6 +505,7 @@ function testSettings() {
 async function test() {
   testSettings();
   await testDiscovery();
+  await testDatabaseRecovery();
   await testRetention();
   await testMarketRebuilds();
   testCalendar();
@@ -393,6 +539,7 @@ async function test() {
   }));
   orders.push({...orders[0], resourceType: 'X'});
   let stats = 0;
+  let history = [];
   const money = {
     find(query) {
       const range = query.$and[1].date;
@@ -408,12 +555,12 @@ async function test() {
       assert.strictEqual(type.type, 'market.sell');
       rows = rows.filter(r => r.__seededBy !== tag || r.type !== type.type || r.date >= range.date.$lt);
     },
-    insert(row) { rows.push(row); return row; }
+    insert: row => insertSale(rows, row)
   };
   const db = {'users.money': money, 'market.orders': {find(query) {
     assert.strictEqual(query.active, true);
     return orders;
-  }}};
+  }}, 'market.stats': {find: () => history}};
   const common = {storage: {db}};
   for (let i = 0; i < 8; i++) mod({common, engine: new EventEmitter()});
   const backend = new EventEmitter();
@@ -424,6 +571,8 @@ async function test() {
   config.cronjobs = {calcMarketStats: [3600, () => {
     assert.strictEqual(rows.length, 8);
     stats++;
+    history = statsRows(rows);
+    return history;
   }]};
   backend.emit('expressPostConfig');
   async function run() {
