@@ -224,6 +224,7 @@ module.exports = function(config) {
   let status = 'pending';
   let started;
   let startup = true;
+  let historyReady = false;
   let warned = false;
   let options;
   let fullDue = 0;
@@ -260,9 +261,11 @@ module.exports = function(config) {
         covered = new Set(prices.keys());
         if (regular) fullDue = Math.min(Date.now() + INTERVAL, nextRollover(now));
         status = 'ready';
-        if (startup && prices.size) {
+        if (!historyReady && prices.size) {
+          historyReady = true;
           const seconds = Math.round((Date.now() - started) / 1000);
-          console.log('[market-deals-seed] history ready after ' + seconds + ' s');
+          console.log('[market-deals-seed] history ready after ' + seconds + ' s' +
+            (startup ? '' : ' (startup gate already released)'));
         }
       }
     } catch (error) {
