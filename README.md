@@ -104,7 +104,7 @@ creation until seeding and stats finish. No driver patch or extra service.
 | Event | Behavior |
 | --- | --- |
 | No eligible orders at startup | Poll every 2 s for up to 30 s; log `no orders yet, retrying` once; release gate |
-| Initial history ready | Log `history ready after N s` |
+| First successful seed with orders | Log `history ready after N s` once per backend start, including late orders |
 | Seed or messaging failure / 90 s timeout | Log error; release gate |
 | Gate requests | Unique IDs via storage pub/sub every 500 ms |
 
