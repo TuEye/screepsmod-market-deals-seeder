@@ -91,10 +91,12 @@ and RC.3 on npm, and to 0.2.0 in a local registry.
   Keep the backend time zone consistent.
 - Synthetic records use `__seededBy: "market-deals-seed"` and user
   `system`. Existing timestamps and real sales remain unchanged.
-  Invalid/failed reads abort before writes.
+  Invalid/failed reads abort before writes; inserts must return a record ID.
 - Rebuild stats via `calcMarketStats` after the initial pass with orders
-  (even if no inserts), or when a later pass inserts/deletes rows.
-  A serial queue prevents overlapping scheduled and on-demand rebuilds.
+  (even if no inserts), after inserts/deletes, or after a failed rebuild.
+  Verify the returned and stored rows, including duplicates and missing
+  resources, inside the serial queue. Errors retry on the next 5 min check,
+  even without new sales.
 
 ### Startup and history cache
 
