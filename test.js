@@ -205,6 +205,7 @@ async function testDiscovery() {
   const timers = [];
   const warnings = [];
   const logs = [];
+  const readyLogs = () => logs.filter(m => m.includes('history ready after'));
   const errors = [];
   const env = {MARKET_SEED_BLACKLIST: 'X', MARKET_SEED_DAYS: '1', MARKET_SEED_MIN_DEALS_PER_DAY: '1'};
   const sandbox = {
@@ -267,6 +268,7 @@ async function testDiscovery() {
   orders.push(order);
   await tick(300000);
   assert.strictEqual(rows.length, 1);
+  assert.deepStrictEqual(readyLogs(), ['[market-deals-seed] history ready after 630 s (startup gate already released)']);
   const afterFirst = stats;
   await tick(300000);
   assert.strictEqual(reads, initialReads + 1);
@@ -284,6 +286,7 @@ async function testDiscovery() {
   assert.strictEqual(clock, rollover);
   assert.strictEqual(rows.length, 4);
   assert.strictEqual(stats, afterFirst + 2);
+  assert.strictEqual(readyLogs().length, 1);
 
   // The initial rebuild is required even if all sales already exist.
   orders.splice(2);
@@ -292,7 +295,8 @@ async function testDiscovery() {
   await tick(2000);
   orders.push(order);
   await tick(2000);
-  assert(logs.some(m => m.includes('history ready after 6 s')));
+  assert.strictEqual(readyLogs().length, 2);
+  assert.strictEqual(readyLogs()[1], '[market-deals-seed] history ready after 6 s');
   assert.strictEqual(stats, afterFirst + 3);
   assert.strictEqual(rows.length, 4);
   orders.push({...order, resourceType: 'K'});
@@ -300,6 +304,30 @@ async function testDiscovery() {
   assert.strictEqual(stats, afterFirst + 3);
   await tick(300000);
   assert.strictEqual(stats, afterFirst + 3);
+  assert.strictEqual(readyLogs().length, 2);
+
+  boot();
+  await tick(2000);
+  assert.strictEqual(readyLogs().length, 3);
+  assert.strictEqual(readyLogs()[2], '[market-deals-seed] history ready after 2 s');
+  await tick(300000);
+  assert.strictEqual(readyLogs().length, 3);
+
+  // Late orders with existing sales still report history readiness once.
+  orders.splice(2);
+  boot();
+  for (let i = 0; i < 15; i++) await tick(2000);
+  assert.strictEqual(readyLogs().length, 3);
+  const existingStats = stats;
+  const existingRows = rows.length;
+  orders.push(order);
+  await tick(300000);
+  assert.strictEqual(readyLogs().length, 4);
+  assert.strictEqual(readyLogs()[3], '[market-deals-seed] history ready after 330 s (startup gate already released)');
+  assert.strictEqual(rows.length, existingRows);
+  assert.strictEqual(stats, existingStats);
+  await tick(300000);
+  assert.strictEqual(readyLogs().length, 4);
 }
 
 function testSettings() {
